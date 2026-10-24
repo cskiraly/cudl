@@ -4,6 +4,7 @@
 
 import hashlib
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from cudl.core import (
     BOOTSTRAP_SKILL, CudlError, GIT, MARKER, TEMPLATE, TOOL_ROOT, git, head_branch, pinned_head,
-    run,
+    run, status_entries,
 )
 from cudl.lab import (
     Lab, install_lab_hooks, keep_pins, keep_since, pins_in, read_marker, require_main, setup_local,
@@ -175,6 +176,7 @@ def cmd_upgrade(a):
     if not TEMPLATE.is_dir():
         raise CudlError("run upgrade from the cudl tool repository")
     before = tool_files(w.top)
+    marks = {rel: file_hash(w.top / rel) for rel in (MARKER, "CLAUDE.md")}  # changed by upgrade_user_file, claude_files
     install_tool(w.top)
     install_lab_hooks(w)
     backfill_keeps(w)
@@ -199,11 +201,22 @@ def cmd_upgrade(a):
     wrote = [rel for flag, rel in USER_FILES.items() if upgrade_user_file(w, rel, flag in take)]
     if changed:
         print(f"updated {', '.join(changed)}")
-    elif not wrote:
+    paths = changed + wrote + [rel for rel, h in marks.items() if file_hash(w.top / rel) != h]
+    differ = [p for _, _, p in status_entries(w.top, *paths)] if paths else []  # not a file put back as committed
+    paths = [p for p in paths if any(d == p or d.startswith(p + "/") for d in differ)]
+    if not (changed or wrote or paths):
         print("the tool's files were up to date")
         return
-    print("review with git diff, then cudl commit\n"
-          "features made earlier get the upgrade with `cudl sync` in each feature")
+    if paths:
+        # only these paths: `cudl commit` would take every change in the lab, the moved pins and the code
+        # repos' staged changes too, into the upgrade's commit
+        q = shlex.join(paths)
+        print(f"review with git diff -- {q}\n"
+              f"then commit just these, leaving the lab's other changes as they are:\n"
+              f"  git add -A -- {q} && git commit -m 'cudl: upgrade' -- {q}")
+    else:
+        print("nothing to commit: they are as the lab last committed them")
+    print("features made earlier get the upgrade with `cudl sync` in each feature")
     if ".codex/hooks.json" in changed:
         print("codex: re-trust the changed hooks in /hooks")
 

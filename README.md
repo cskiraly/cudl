@@ -141,9 +141,10 @@ cudl needs Python 3.12 and git 2.43 or later; `cudl open` needs tmux, and `cudl 
 `cudl clean-branch` need `git-filter-repo`.
 
 To upgrade, `git pull` in your clone: the installed `cudl` links to it. Each lab keeps its own copy,
-so then run `cudl upgrade` in each lab, review the changes and commit them
-(`cudl commit -m "cudl: upgrade"`). A feature made before the upgrade gets it with
-`cudl sync -f <feature>`. In Codex, trust the changed hooks again in `/hooks`.
+so then run `cudl upgrade` in each lab, review the changes and commit them with the line it
+prints, which commits its files alone, whatever else the lab has under way. A feature made before
+the upgrade gets it with `cudl sync -f <feature>`. In Codex, trust the changed hooks again in
+`/hooks`.
 
 ## Status
 

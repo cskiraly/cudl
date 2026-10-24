@@ -485,6 +485,50 @@ class TestLab(CudlTest):
         self.assertNotIn(".codex/hooks.json", out)
         self.assertIn("up to date", out)
 
+    def test_upgrade_prints_a_commit_of_its_own_files(self):
+        """upgrade said "then cudl commit", which in a lab with work under way commits all of it with the
+        upgrade: a draft, a running session's log, a moved pin, a code repo's staged change."""
+        import hashlib
+        old = "# an older template\n"
+        (self.w / "AGENTS.md").write_text(old)
+        marker = json.loads((self.w / ".cudl.json").read_text())
+        marker["templates"]["AGENTS.md"] = hashlib.sha256(old.encode()).hexdigest()
+        (self.w / ".cudl.json").write_text(json.dumps(marker))
+        (self.w / ".codex/hooks.json").write_text("{}")
+        (self.w / ".agents/skills/wrap/SKILL.md").write_text("an older skill\n")
+        self.git(self.w, "commit", "-qam", "an older cudl")
+        # the work under way
+        (self.w / "notes/draft.md").write_text("not for the upgrade\n")
+        (self.w / "journal.md").write_text((self.w / "journal.md").read_text() + "- a finding\n")
+        a = self.w / "code/alpha"
+        (a / "moved").write_text("1\n")
+        self.git(a, "add", "moved")
+        self.git(a, "commit", "-qm", "a commit the lab doesn't pin yet")
+        (a / "staged").write_text("1\n")
+        self.git(a, "add", "staged")
+        pin, alpha = self.pin(self.w, "code/alpha"), self.head(a)
+
+        out = self.cudl("upgrade").stdout
+        lines = [l.strip() for l in out.splitlines() if l.strip().startswith("git add")]
+        self.assertEqual(len(lines), 1, out)
+        self.sh("sh", "-c", lines[0])
+        self.assertEqual(self.git(self.w, "log", "-1", "--format=%s"), "cudl: upgrade")
+        self.assertEqual(sorted(self.git(self.w, "show", "--name-only", "--format=", "HEAD").split()),
+                         [".agents/skills/wrap/SKILL.md", ".codex/hooks.json", ".cudl.json", "AGENTS.md"])
+        self.assertEqual(self.pin(self.w, "code/alpha"), pin)
+        self.assertEqual(self.head(a), alpha)
+        self.assertIn("A  staged", self.git(a, "status", "--porcelain"))
+        status = self.sh("git", "status", "--porcelain", "--ignore-submodules=dirty").stdout
+        self.assertIn("?? notes/draft.md", status)
+        self.assertIn(" M journal.md", status)
+        self.assertIn(" M code/alpha", status)
+        # files put back as the lab has them: nothing to commit, and no commit line that would fail
+        (self.w / "CLAUDE.md").unlink()
+        (self.w / ".claude/skills/wrap").unlink()
+        out = self.cudl("upgrade").stdout
+        self.assertIn("nothing to commit", out)
+        self.assertNotIn("git add", out)
+
 
 if __name__ == "__main__":
     unittest.main()

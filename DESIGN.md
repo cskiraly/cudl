@@ -409,7 +409,12 @@ destructive, clean worktrees before removal, and a main lab with no pending chan
     code checkout's is a file, so a build there stamps the lab's commit as `vcs.revision`. The start
     context says so when a checkout has a `go.mod`.
   - **`upgrade`** compares its files before and after (content, and where links point) and says which
-    changed; Codex's re-trust only when `.codex/hooks.json` did.
+    changed; Codex's re-trust only when `.codex/hooks.json` did. It printed "then cudl commit", which
+    in a lab with work under way took all of it into the upgrade's commit (every lab change, the moved
+    pins, the code repos' staged changes). It prints a plain git commit of its own paths instead (the
+    tool files, the user files it replaced, `.cudl.json`, a `CLAUDE.md` it made), those that differ
+    from the lab's last commit; plain git, since `cudl commit --lab` still records moved pins and
+    commits staged code.
 
 ## Rewritten parents and finishing stacks
 
