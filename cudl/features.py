@@ -14,6 +14,7 @@ from cudl.core import (
     AGENTS, CudlError, GIT, busy, changed_paths, check_signing, code_strays, conflicted, git, git_ok,
     git_retry, has_staged, head_branch, head_sha, history_pins, in_progress, index_pins, is_ancestor,
     is_checkout, lab_changes, lab_lock, pinned, pinned_head, porcelain, run, short, stale_pin, status_entries,
+    take_trailers, trailed,
 )
 from cudl.lab import (
     KEEP, Lab, base_of, base_problem, keep_since, lab_tops, require_feature, setup_local,
@@ -146,7 +147,7 @@ def cmd_new(a, quiet=False):
     if has_staged(top):
         start = f"cudl: start feature {feat}" + (f" from {parent}" if parent else "")
         try:
-            git(top, "commit", "-q", "-m", start)
+            git(top, "commit", "-q", "-m", trailed(start))
         except CudlError as e:
             raise CudlError(f"{e}\n{feat} is made, all but its start commit: once commits work, "
                             f"`cudl commit -f {feat} -m \"{start}\"` completes it") from None
@@ -325,6 +326,7 @@ def cmd_commit(a):
         problems.append(f"the lab has unresolved conflicts: {', '.join(stuck[:5])}: resolve them first")
     if problems:
         raise CudlError("nothing committed:\n  " + "\n  ".join(problems))
+    take_trailers(per.get("lab") or default)  # for the memory commit on main too
     link_session(w)
     for r in to_take:
         print(f"{r.name}: was pinned; now on branch {w.feature} (base {take_repo(w, r)})")
@@ -380,7 +382,7 @@ def cmd_commit(a):
             msg = per.get("lab") or default
             if not msg:
                 raise CudlError("lab has changes: pass -m <msg>")
-            git(w.top, "commit", "-q", "-m", msg, *trailers, *(["--", *only] if only else []))
+            git(w.top, "commit", "-q", "-m", trailed(msg), *trailers, *(["--", *only] if only else []))
             keep_since(w, old)
             print(f"lab: {short(head_sha(w.top))} on {head_branch(w.top)}")
         elif not done:
@@ -441,6 +443,7 @@ def cmd_squash(a):
     if not plan:
         print("nothing to squash (at most one commit per repo since its base)")
         return
+    take_trailers(per.get("lab") or default)  # the lab's message below is its own
     for r, d, base, commits, msg in plan:
         # keep the old tip, then fold everything since the base into the index
         run(GIT + ["update-ref", "--stdin"], d, input=f"create {KEEP}{commits[-1]} {commits[-1]}\n", check=False)
@@ -455,7 +458,8 @@ def cmd_squash(a):
 
 
 def resolve_generated(top, conflicts, repos, gitlinks=True):
-    """Resolve the conflicts cudl owns: submodule pointers and the generated index."""
+    """Resolve the conflicts cudl owns: submodule pointers, the generated index, and journal.md, which
+    both sides append to."""
     paths = {r.path for r in repos.values()}
     remaining = []
     for c in conflicts:
@@ -464,9 +468,38 @@ def resolve_generated(top, conflicts, repos, gitlinks=True):
         elif c == "journal/INDEX.md":
             build_index(top)
             git(top, "add", c)
+        elif c == "journal.md" and union_resolve(top, c):
+            print("lab: journal.md: both sides' entries kept (a union merge); check where they meet")
         else:
             remaining.append(c)
     return remaining
+
+
+def union_blob(top, entries, path):
+    """(mode, blob) of git's union (merge=union) of a conflicted file's sides, from its index entries
+    (`mode sha stage<TAB>path`, as `ls-files -u` and `merge-tree` list them); None unless the base and
+    both sides have it."""
+    stages = {}
+    for entry in entries:
+        meta, _, p = entry.partition("\t")
+        if p == path:
+            mode, sha, n = meta.split()
+            stages[n] = mode, sha
+    if set(stages) != {"1", "2", "3"}:
+        return None
+    return stages["2"][0], git(top, "merge-file", "--object-id", "--union", stages["2"][1], stages["1"][1],
+                               stages["3"][1])
+
+
+def union_resolve(top, path):
+    """A content conflict in this file, resolved as git's union of both sides; False, and left as it
+    is, unless the base and both sides have it."""
+    got = union_blob(top, git(top, "ls-files", "-u", "-z", "--", path).split("\0"), path)
+    if not got:
+        return False
+    git(top, "update-index", "--cacheinfo", f"{got[0]},{got[1]},{path}")
+    git(top, "checkout", "--", path)
+    return True
 
 
 def add_all(top):
@@ -546,7 +579,7 @@ def record_moved_pins(w, why):
         trailers = [x for r in record for x in
                     ("--trailer", f"Code: {r.name} {head_branch(w.top / r.path)} {short(head_sha(w.top / r.path))}")]
         old = pinned_head(w.top)
-        git_retry(w.top, "commit", "-q", "-m", f"cudl: pins {', '.join(r.name for r in record)} (before {why})",
+        git_retry(w.top, "commit", "-q", "-m", trailed(f"cudl: pins {', '.join(r.name for r in record)} (before {why})"),
                   *trailers, "--", *paths)
         keep_since(w, old)
     print(f"lab: recorded the pins of {', '.join(r.name for r in record)}")
@@ -726,8 +759,8 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
             for ref in published:
                 print(f"  {ref} has the old commits")
         merging = not is_ancestor(w.top, follows, "HEAD")
-        p = run(GIT + ["merge", "--no-edit", "-m", f"Merge branch '{main_branch}' into feat/{feat}", follows], w.top,
-                check=False) if merging else None
+        p = run(GIT + ["merge", "--no-edit", "-m", trailed(f"Merge branch '{main_branch}' into feat/{feat}"), follows],
+                w.top, check=False) if merging else None
         follow_pins(w, repos, follows, main_branch)  # before the merge is committed or stops: whatever commits it records these pins
         if merging:
             if p.returncode != 0:
@@ -735,7 +768,7 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
                 if remaining:
                     raise CudlError(f"lab merge conflicts in: {', '.join(remaining)}\n"
                                     f"resolve them, then `cudl commit -m ...`")
-                git(w.top, "commit", "-q", "--no-edit")
+                git(w.top, "commit", "-q", "--no-edit", "--cleanup=strip")  # without git's `# Conflicts:` list
             print(f"lab: merged {main_branch}")
         for r in w.repos().values():  # read again: the merge brings a repo main added since
             if not is_checkout(w.top / r.path):
@@ -748,7 +781,7 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
         build_index(w.top)
         add_all(w.top)
         if has_staged(w.top):
-            git(w.top, "commit", "-q", "-m", f"cudl: sync {feat} with {main_branch}")
+            git(w.top, "commit", "-q", "-m", trailed(f"cudl: sync {feat} with {main_branch}"))
     keep_since(w, old)
     print("in sync")
 

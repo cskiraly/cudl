@@ -123,6 +123,30 @@ def git_ok(cwd, *args):
     return run(GIT + list(args), cwd, check=False).returncode == 0
 
 
+# the caller's trailers (--trailer, and commit's lab message's): every lab commit of this command ends with
+# them, never a code repo's; main sets them, in place (the modules share this list)
+TRAILERS = []
+
+
+def trailed(msg):
+    """A lab commit's message, ending with the command's trailers; one it has already isn't repeated
+    (whatever a repository's trailer.* settings say: git runs outside any, in a directory that exists)."""
+    if not TRAILERS:
+        return msg
+    # without its newline, a one-line message is taken for the trailer block: they'd join its subject
+    return run(GIT + ["interpret-trailers", "--no-divider", "--if-exists=addIfDifferent",
+                      *[x for t in TRAILERS for x in ("--trailer", t)]], "/", input=msg.rstrip("\n") + "\n").stdout
+
+
+def take_trailers(msg):
+    """The trailers a message ends with count as given with --trailer, for the command's other lab commits:
+    those whose token has a hyphen (Claude-Session, Signed-off-by), not a closing line of prose (`Next: …`)."""
+    if msg:
+        got = run(GIT + ["interpret-trailers", "--parse", "--no-divider"], "/",
+                  input=msg.rstrip("\n") + "\n").stdout.splitlines()
+        TRAILERS.extend(t for t in got if "-" in t.split(":", 1)[0] and t not in TRAILERS)
+
+
 def git_retry(cwd, *args, tries=10):
     """Run a git command that may race another session for the index lock."""
     for i in range(tries):
@@ -206,7 +230,7 @@ def commit_selected(top, take, states, msg, extra=()):
     try:
         if not new and git_ok(top, "--literal-pathspecs", "diff", "--quiet", "HEAD", "--", *take):
             return False  # nothing a pathspec commit would record
-        git_retry(top, "--literal-pathspecs", "commit", "-q", "-m", msg, *extra, "--", *take)
+        git_retry(top, "--literal-pathspecs", "commit", "-q", "-m", trailed(msg), *extra, "--", *take)
     except CudlError:
         if new:
             run(GIT + ["--literal-pathspecs", "reset", "-q", "--", *new], top, check=False)

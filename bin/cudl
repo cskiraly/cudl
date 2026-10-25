@@ -164,6 +164,30 @@ def git_ok(cwd, *args):
     return run(GIT + list(args), cwd, check=False).returncode == 0
 
 
+# the caller's trailers (--trailer, and commit's lab message's): every lab commit of this command ends with
+# them, never a code repo's; main sets them, in place (the modules share this list)
+TRAILERS = []
+
+
+def trailed(msg):
+    """A lab commit's message, ending with the command's trailers; one it has already isn't repeated
+    (whatever a repository's trailer.* settings say: git runs outside any, in a directory that exists)."""
+    if not TRAILERS:
+        return msg
+    # without its newline, a one-line message is taken for the trailer block: they'd join its subject
+    return run(GIT + ["interpret-trailers", "--no-divider", "--if-exists=addIfDifferent",
+                      *[x for t in TRAILERS for x in ("--trailer", t)]], "/", input=msg.rstrip("\n") + "\n").stdout
+
+
+def take_trailers(msg):
+    """The trailers a message ends with count as given with --trailer, for the command's other lab commits:
+    those whose token has a hyphen (Claude-Session, Signed-off-by), not a closing line of prose (`Next: …`)."""
+    if msg:
+        got = run(GIT + ["interpret-trailers", "--parse", "--no-divider"], "/",
+                  input=msg.rstrip("\n") + "\n").stdout.splitlines()
+        TRAILERS.extend(t for t in got if "-" in t.split(":", 1)[0] and t not in TRAILERS)
+
+
 def git_retry(cwd, *args, tries=10):
     """Run a git command that may race another session for the index lock."""
     for i in range(tries):
@@ -247,7 +271,7 @@ def commit_selected(top, take, states, msg, extra=()):
     try:
         if not new and git_ok(top, "--literal-pathspecs", "diff", "--quiet", "HEAD", "--", *take):
             return False  # nothing a pathspec commit would record
-        git_retry(top, "--literal-pathspecs", "commit", "-q", "-m", msg, *extra, "--", *take)
+        git_retry(top, "--literal-pathspecs", "commit", "-q", "-m", trailed(msg), *extra, "--", *take)
     except CudlError:
         if new:
             run(GIT + ["--literal-pathspecs", "reset", "-q", "--", *new], top, check=False)
@@ -2471,7 +2495,7 @@ def cmd_new(a, quiet=False):
     if has_staged(top):
         start = f"cudl: start feature {feat}" + (f" from {parent}" if parent else "")
         try:
-            git(top, "commit", "-q", "-m", start)
+            git(top, "commit", "-q", "-m", trailed(start))
         except CudlError as e:
             raise CudlError(f"{e}\n{feat} is made, all but its start commit: once commits work, "
                             f"`cudl commit -f {feat} -m \"{start}\"` completes it") from None
@@ -2650,6 +2674,7 @@ def cmd_commit(a):
         problems.append(f"the lab has unresolved conflicts: {', '.join(stuck[:5])}: resolve them first")
     if problems:
         raise CudlError("nothing committed:\n  " + "\n  ".join(problems))
+    take_trailers(per.get("lab") or default)  # for the memory commit on main too
     link_session(w)
     for r in to_take:
         print(f"{r.name}: was pinned; now on branch {w.feature} (base {take_repo(w, r)})")
@@ -2705,7 +2730,7 @@ def cmd_commit(a):
             msg = per.get("lab") or default
             if not msg:
                 raise CudlError("lab has changes: pass -m <msg>")
-            git(w.top, "commit", "-q", "-m", msg, *trailers, *(["--", *only] if only else []))
+            git(w.top, "commit", "-q", "-m", trailed(msg), *trailers, *(["--", *only] if only else []))
             keep_since(w, old)
             print(f"lab: {short(head_sha(w.top))} on {head_branch(w.top)}")
         elif not done:
@@ -2766,6 +2791,7 @@ def cmd_squash(a):
     if not plan:
         print("nothing to squash (at most one commit per repo since its base)")
         return
+    take_trailers(per.get("lab") or default)  # the lab's message below is its own
     for r, d, base, commits, msg in plan:
         # keep the old tip, then fold everything since the base into the index
         run(GIT + ["update-ref", "--stdin"], d, input=f"create {KEEP}{commits[-1]} {commits[-1]}\n", check=False)
@@ -2780,7 +2806,8 @@ def cmd_squash(a):
 
 
 def resolve_generated(top, conflicts, repos, gitlinks=True):
-    """Resolve the conflicts cudl owns: submodule pointers and the generated index."""
+    """Resolve the conflicts cudl owns: submodule pointers, the generated index, and journal.md, which
+    both sides append to."""
     paths = {r.path for r in repos.values()}
     remaining = []
     for c in conflicts:
@@ -2789,9 +2816,38 @@ def resolve_generated(top, conflicts, repos, gitlinks=True):
         elif c == "journal/INDEX.md":
             build_index(top)
             git(top, "add", c)
+        elif c == "journal.md" and union_resolve(top, c):
+            print("lab: journal.md: both sides' entries kept (a union merge); check where they meet")
         else:
             remaining.append(c)
     return remaining
+
+
+def union_blob(top, entries, path):
+    """(mode, blob) of git's union (merge=union) of a conflicted file's sides, from its index entries
+    (`mode sha stage<TAB>path`, as `ls-files -u` and `merge-tree` list them); None unless the base and
+    both sides have it."""
+    stages = {}
+    for entry in entries:
+        meta, _, p = entry.partition("\t")
+        if p == path:
+            mode, sha, n = meta.split()
+            stages[n] = mode, sha
+    if set(stages) != {"1", "2", "3"}:
+        return None
+    return stages["2"][0], git(top, "merge-file", "--object-id", "--union", stages["2"][1], stages["1"][1],
+                               stages["3"][1])
+
+
+def union_resolve(top, path):
+    """A content conflict in this file, resolved as git's union of both sides; False, and left as it
+    is, unless the base and both sides have it."""
+    got = union_blob(top, git(top, "ls-files", "-u", "-z", "--", path).split("\0"), path)
+    if not got:
+        return False
+    git(top, "update-index", "--cacheinfo", f"{got[0]},{got[1]},{path}")
+    git(top, "checkout", "--", path)
+    return True
 
 
 def add_all(top):
@@ -2871,7 +2927,7 @@ def record_moved_pins(w, why):
         trailers = [x for r in record for x in
                     ("--trailer", f"Code: {r.name} {head_branch(w.top / r.path)} {short(head_sha(w.top / r.path))}")]
         old = pinned_head(w.top)
-        git_retry(w.top, "commit", "-q", "-m", f"cudl: pins {', '.join(r.name for r in record)} (before {why})",
+        git_retry(w.top, "commit", "-q", "-m", trailed(f"cudl: pins {', '.join(r.name for r in record)} (before {why})"),
                   *trailers, "--", *paths)
         keep_since(w, old)
     print(f"lab: recorded the pins of {', '.join(r.name for r in record)}")
@@ -3051,8 +3107,8 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
             for ref in published:
                 print(f"  {ref} has the old commits")
         merging = not is_ancestor(w.top, follows, "HEAD")
-        p = run(GIT + ["merge", "--no-edit", "-m", f"Merge branch '{main_branch}' into feat/{feat}", follows], w.top,
-                check=False) if merging else None
+        p = run(GIT + ["merge", "--no-edit", "-m", trailed(f"Merge branch '{main_branch}' into feat/{feat}"), follows],
+                w.top, check=False) if merging else None
         follow_pins(w, repos, follows, main_branch)  # before the merge is committed or stops: whatever commits it records these pins
         if merging:
             if p.returncode != 0:
@@ -3060,7 +3116,7 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
                 if remaining:
                     raise CudlError(f"lab merge conflicts in: {', '.join(remaining)}\n"
                                     f"resolve them, then `cudl commit -m ...`")
-                git(w.top, "commit", "-q", "--no-edit")
+                git(w.top, "commit", "-q", "--no-edit", "--cleanup=strip")  # without git's `# Conflicts:` list
             print(f"lab: merged {main_branch}")
         for r in w.repos().values():  # read again: the merge brings a repo main added since
             if not is_checkout(w.top / r.path):
@@ -3073,7 +3129,7 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
         build_index(w.top)
         add_all(w.top)
         if has_staged(w.top):
-            git(w.top, "commit", "-q", "-m", f"cudl: sync {feat} with {main_branch}")
+            git(w.top, "commit", "-q", "-m", trailed(f"cudl: sync {feat} with {main_branch}"))
     keep_since(w, old)
     print("in sync")
 
@@ -3353,9 +3409,15 @@ def cmd_finish(a):
             if (a.no_ff, a.keep) != (cur["no_ff"], cur["keep"]):
                 print(f"note: going on as it started: {st['command']}")
         fresh = st is None
-        st = st or {"command": f"cudl finish {feat}" + (" --no-ff" if a.no_ff else "") + (" --keep" if a.keep else ""),
+        st = st or {"command": with_trailers(f"cudl finish {feat}" + (" --no-ff" if a.no_ff else "")
+                                             + (" --keep" if a.keep else "")),
                     "stack": None, "current": None}
         finish_feature(main, feat, a.no_ff, a.keep, st, claim=fresh)
+
+
+def with_trailers(command):
+    """A finish's command as its rerun repeats it: with the trailers it was given."""
+    return command + "".join(f" --trailer {shlex.quote(t)}" for t in TRAILERS)
 
 
 ABANDON = "cudl-abandon"
@@ -3620,9 +3682,15 @@ def merge_finish(main, cur):
                             f"`git -C {m} merge --abort`, then rerun")
         # the index must be exactly the merge (as git computes it) plus the new pins and the index file
         merging = git_ok(m, "rev-parse", "-q", "--verify", "MERGE_HEAD")
-        expected = run(GIT + ["merge-tree", "--write-tree", "--no-messages", "HEAD", tip], m, check=False).stdout.split()[:1] \
-            if merging else [tree(m, "HEAD")]
+        # its tree, then its conflicts' index entries: a journal.md that is their union is resolve_generated's,
+        # from now or from a run before
+        out = run(GIT + ["merge-tree", "--write-tree", "--no-messages", "HEAD", tip], m,
+                  check=False).stdout.splitlines() if merging else [tree(m, "HEAD")]
+        expected = out[:1]
         allowed = {c["path"] for c in cur["code"].values()} | {"journal/INDEX.md"}
+        union = union_blob(m, out[1:], "journal.md")
+        if union and run(GIT + ["rev-parse", "-q", "--verify", ":journal.md"], m, check=False).stdout.strip() == union[1]:
+            allowed.add("journal.md")
         unexpected = sorted(set(git(m, "diff-index", "--cached", "--name-only", expected[0]).splitlines()) - allowed) \
             if expected else ["(the merge can't be recomputed)"]
         if unexpected:
@@ -3633,7 +3701,7 @@ def merge_finish(main, cur):
                     for x in ("--trailer", f"Code: {n} {c['base']} {short(head_sha(m / c['path']))}")]
         trailers += ["--trailer", f"Cudl-op: {cur['op']}"]
         if merging or has_staged(m):
-            git(m, "commit", "-q", "-m", f"cudl: finish {feat}", *trailers)
+            git(m, "commit", "-q", "-m", trailed(f"cudl: finish {feat}"), *trailers)
     keep_since(main, old)
     print(f"lab: merged feat/{feat} into {cur['main_branch']}")
     return head_sha(m)
@@ -3786,7 +3854,7 @@ def finish_stack(main, top, no_ff, st):
             print(f"note: going on as it started: {st['command']}")
         no_ff = st["stack"]["no_ff"]
     else:
-        st = {"command": f"cudl finish --stack {top}" + (" --no-ff" if no_ff else ""),
+        st = {"command": with_trailers(f"cudl finish --stack {top}" + (" --no-ff" if no_ff else "")),
               "stack": {"top": top, "no_ff": no_ff, "done": {}}, "current": None}
     done = st["stack"]["done"]
     chain = []
@@ -4248,7 +4316,7 @@ def cmd_add(a):
         git(d, "switch", "-q", branch)
     old = pinned_head(w.top)
     git(w.top, "add", ".gitmodules", path)
-    git(w.top, "commit", "-q", "-m", f"cudl: add {a.name} ({branch})", "--", ".gitmodules", path)
+    git(w.top, "commit", "-q", "-m", trailed(f"cudl: add {a.name} ({branch})"), "--", ".gitmodules", path)
     keep_since(w, old)
     print(f"added {path}, integration branch {branch}")
 
@@ -5114,7 +5182,7 @@ def cmd_feedback(a):
     rel = str(f.relative_to(w.main))
     with lab_lock(w):
         git_retry(w.main, "add", "--", rel)
-        git_retry(w.main, "commit", "-q", "-m", f"cudl feedback: {title}", "--", rel)
+        git_retry(w.main, "commit", "-q", "-m", trailed(f"cudl feedback: {title}"), "--", rel)
     print(f"recorded {rel} in the main lab. It stays there: cudl never sends anything.\n"
           f"Passing it on to cudl's maintainers is the user's to do, by hand, never an agent's:\n"
           f"  1. edit the file to remove anything private ({PRIVATE});\n"
@@ -5209,8 +5277,13 @@ def main(argv=None):
     here.add_argument("-f", "--feature", dest="sub_feature", metavar="FEATURE", default=argparse.SUPPRESS,
                       help="run in this feature's worktree (or `main`), from anywhere in the lab")
 
-    def command(name, here_too=False, **kw):
-        return sub.add_parser(name, allow_abbrev=False, parents=[here] if here_too else [], **kw)
+    # on the commands that commit in the lab: what a lab's rule may have each lab commit end with
+    trail = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    trail.add_argument("--trailer", action="append", metavar='"TOKEN: VALUE"',
+                       help="end every lab commit this command makes with this trailer, and no code commit (repeatable)")
+
+    def command(name, here_too=False, commits=False, **kw):
+        return sub.add_parser(name, allow_abbrev=False, parents=[here] * here_too + [trail] * commits, **kw)
 
     p = command("init", help="create a cudl")
     p.add_argument("dir")
@@ -5229,7 +5302,7 @@ def main(argv=None):
     p = command("setup", here_too=True, help="rewrite this worktree's settings.local.json (after a clone or move)")
     p.set_defaults(fn=cmd_setup)
 
-    p = command("add", help="add a code repository as code/<name>")
+    p = command("add", commits=True, help="add a code repository as code/<name>")
     p.add_argument("name")
     p.add_argument("url")
     p.add_argument("-b", "--branch", help="integration branch (default: the checked-out one)")
@@ -5237,7 +5310,7 @@ def main(argv=None):
                    "(e.g. -b lab --from main), so your merges don't land on upstream's branch")
     p.set_defaults(fn=cmd_add)
 
-    p = command("new", help="start a feature: lab and code worktrees under wt/<feature>")
+    p = command("new", commits=True, help="start a feature: lab and code worktrees under wt/<feature>")
     p.add_argument("feature")
     p.add_argument("-r", "--repo", action="append", help="repo(s) the feature changes (comma list or repeat)")
     p.add_argument("--all", action="store_true", help="branch every repo")
@@ -5256,11 +5329,11 @@ def main(argv=None):
     p = command("status", here_too=True, help="this worktree: repos, branches, changes; set, clear and page: "
                 "the main lab's STATUS.md, written from each worktree's status")
     ss = p.add_subparsers(dest="action", metavar="{set,clear,page}")
-    q = ss.add_parser("set", parents=[here], allow_abbrev=False, help="replace a section of this worktree's status "
+    q = ss.add_parser("set", parents=[here, trail], allow_abbrev=False, help="replace a section of this worktree's status "
                       "(no text removes it), commit it on main, and write STATUS.md")
     q.add_argument("section", help="Running, Waiting on you, Next, Open, Recently done, or another")
     q.add_argument("text", nargs="*", help="the section's Markdown (`-`: read it from stdin)")
-    q = ss.add_parser("clear", parents=[here], allow_abbrev=False, help="remove a worktree's whole status (a finished "
+    q = ss.add_parser("clear", parents=[here, trail], allow_abbrev=False, help="remove a worktree's whole status (a finished "
                       "feature's, by name)")
     q.add_argument("label", nargs="?", help="main or a feature (default: this worktree)")
     ss.add_parser("page", parents=[here], allow_abbrev=False, help="write STATUS.md again (after changes made with plain git)")
@@ -5269,7 +5342,7 @@ def main(argv=None):
     p = command("ls", help="all features")
     p.set_defaults(fn=cmd_ls)
 
-    p = command("commit", here_too=True, help="commit code repos, then the lab with the new pins")
+    p = command("commit", here_too=True, commits=True, help="commit code repos, then the lab with the new pins")
     p.add_argument("-m", "--message", action="append",
                    help="message for all; <repo>=<msg> or lab=<msg> for one (repeatable)")
     p.add_argument("-a", "--all", action="store_true", help="stage modified tracked files in code repos")
@@ -5280,7 +5353,7 @@ def main(argv=None):
                    "instead of every lab change")
     p.set_defaults(fn=cmd_commit)
 
-    p = command("sync", here_too=True, help="in a feature, merge the integration branches and main's lab in (the parent's, if stacked)")
+    p = command("sync", here_too=True, commits=True, help="in a feature, merge the integration branches and main's lab in (the parent's, if stacked)")
     p.add_argument("--reparent", action="store_true", help="the parent was abandoned: follow the integration branches instead")
     p.add_argument("--rebase", action="store_true", help="the parent was rewritten (squash, amend, rebase): move this "
                    "feature's own commits onto it (lab commits made again, re-signed, are followed without it)")
@@ -5288,7 +5361,7 @@ def main(argv=None):
                    "--rebase, or lab commits made again)")
     p.set_defaults(fn=cmd_sync)
 
-    p = command("finish", help="merge a feature back and remove its worktrees")
+    p = command("finish", commits=True, help="merge a feature back and remove its worktrees")
     p.add_argument("feature", nargs="?")
     p.add_argument("--stack", metavar="TOP", help="finish TOP and the features it is stacked on, bottom-up, syncing "
                    "each one first; rerun after a stop to go on")
@@ -5298,7 +5371,7 @@ def main(argv=None):
     p.add_argument("--keep", action="store_true", help="merge but keep the worktrees and branches")
     p.set_defaults(fn=cmd_finish)
 
-    p = command("squash", here_too=True, help="in a feature, fold its commits in each owned code repo into one")
+    p = command("squash", here_too=True, commits=True, help="in a feature, fold its commits in each owned code repo into one")
     p.add_argument("-r", "--repo", action="append", help="repo(s) to squash (default: every repo the feature owns)")
     p.add_argument("-m", "--message", action="append", help="message for all; <repo>=<msg> or lab=<msg> for one")
     p.add_argument("--force", action="store_true", help="squash even commits already on a remote-tracking branch")
@@ -5350,7 +5423,7 @@ def main(argv=None):
     p.add_argument("--codex-sessions", help="Codex sessions directory (default: ~/.codex/sessions)")
     p.set_defaults(fn=cmd_import_sessions)
 
-    p = command("feedback", here_too=True, help="record a note about cudl itself (a file in the main lab's "
+    p = command("feedback", here_too=True, commits=True, help="record a note about cudl itself (a file in the main lab's "
                 "notes/cudl-feedback/); nothing is sent: --link prints how you pass a cleaned entry on, by hand")
     p.add_argument("text", nargs="*")
     p.add_argument("--title")
@@ -5371,6 +5444,7 @@ def main(argv=None):
     if sub_feature and a.in_feature and sub_feature != a.in_feature:
         ap.error(f"-f {a.in_feature} and -f {sub_feature} name different features")
     a.in_feature = a.in_feature or sub_feature
+    TRAILERS[:] = getattr(a, "trailer", None) or []
     page = None
     try:
         if a.in_feature:

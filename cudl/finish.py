@@ -7,14 +7,15 @@ import fcntl
 import io
 import json
 import os
+import shlex
 import shutil
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 
 from cudl.core import (
-    CudlError, GIT, busy, changed_paths, code_strays, common_dir, conflicted, git, git_ok, has_staged,
+    CudlError, GIT, TRAILERS, busy, changed_paths, code_strays, common_dir, conflicted, git, git_ok, has_staged,
     head_branch, head_sha, is_ancestor, is_checkout, lab_lock, mib, pinned, pinned_head, porcelain, run,
-    short, split_path, stale_pin, tree,
+    short, split_path, stale_pin, trailed, tree,
 )
 from cudl.lab import Lab, base_of, base_problem, keep_pins, keep_since, pins_in
 from cudl.journal import (
@@ -31,7 +32,7 @@ from cudl.sessions import (
     hook_input, hook_target, lab_descendants, open_sessions, session_home,
 )
 from cudl.features import (
-    check_clean, clean_problems, record_moved_pins, resolve_generated, sync_feature, take_repo,
+    check_clean, clean_problems, record_moved_pins, resolve_generated, sync_feature, take_repo, union_blob,
 )
 
 
@@ -238,9 +239,15 @@ def cmd_finish(a):
             if (a.no_ff, a.keep) != (cur["no_ff"], cur["keep"]):
                 print(f"note: going on as it started: {st['command']}")
         fresh = st is None
-        st = st or {"command": f"cudl finish {feat}" + (" --no-ff" if a.no_ff else "") + (" --keep" if a.keep else ""),
+        st = st or {"command": with_trailers(f"cudl finish {feat}" + (" --no-ff" if a.no_ff else "")
+                                             + (" --keep" if a.keep else "")),
                     "stack": None, "current": None}
         finish_feature(main, feat, a.no_ff, a.keep, st, claim=fresh)
+
+
+def with_trailers(command):
+    """A finish's command as its rerun repeats it: with the trailers it was given."""
+    return command + "".join(f" --trailer {shlex.quote(t)}" for t in TRAILERS)
 
 
 ABANDON = "cudl-abandon"
@@ -505,9 +512,15 @@ def merge_finish(main, cur):
                             f"`git -C {m} merge --abort`, then rerun")
         # the index must be exactly the merge (as git computes it) plus the new pins and the index file
         merging = git_ok(m, "rev-parse", "-q", "--verify", "MERGE_HEAD")
-        expected = run(GIT + ["merge-tree", "--write-tree", "--no-messages", "HEAD", tip], m, check=False).stdout.split()[:1] \
-            if merging else [tree(m, "HEAD")]
+        # its tree, then its conflicts' index entries: a journal.md that is their union is resolve_generated's,
+        # from now or from a run before
+        out = run(GIT + ["merge-tree", "--write-tree", "--no-messages", "HEAD", tip], m,
+                  check=False).stdout.splitlines() if merging else [tree(m, "HEAD")]
+        expected = out[:1]
         allowed = {c["path"] for c in cur["code"].values()} | {"journal/INDEX.md"}
+        union = union_blob(m, out[1:], "journal.md")
+        if union and run(GIT + ["rev-parse", "-q", "--verify", ":journal.md"], m, check=False).stdout.strip() == union[1]:
+            allowed.add("journal.md")
         unexpected = sorted(set(git(m, "diff-index", "--cached", "--name-only", expected[0]).splitlines()) - allowed) \
             if expected else ["(the merge can't be recomputed)"]
         if unexpected:
@@ -518,7 +531,7 @@ def merge_finish(main, cur):
                     for x in ("--trailer", f"Code: {n} {c['base']} {short(head_sha(m / c['path']))}")]
         trailers += ["--trailer", f"Cudl-op: {cur['op']}"]
         if merging or has_staged(m):
-            git(m, "commit", "-q", "-m", f"cudl: finish {feat}", *trailers)
+            git(m, "commit", "-q", "-m", trailed(f"cudl: finish {feat}"), *trailers)
     keep_since(main, old)
     print(f"lab: merged feat/{feat} into {cur['main_branch']}")
     return head_sha(m)
@@ -671,7 +684,7 @@ def finish_stack(main, top, no_ff, st):
             print(f"note: going on as it started: {st['command']}")
         no_ff = st["stack"]["no_ff"]
     else:
-        st = {"command": f"cudl finish --stack {top}" + (" --no-ff" if no_ff else ""),
+        st = {"command": with_trailers(f"cudl finish --stack {top}" + (" --no-ff" if no_ff else "")),
               "stack": {"top": top, "no_ff": no_ff, "done": {}}, "current": None}
     done = st["stack"]["done"]
     chain = []

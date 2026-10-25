@@ -12,7 +12,7 @@ from pathlib import Path
 
 from cudl.core import (
     BOOTSTRAP_SKILL, CudlError, GIT, MARKER, TEMPLATE, TOOL_ROOT, git, head_branch, pinned_head,
-    run, status_entries,
+    run, status_entries, trailed,
 )
 from cudl.lab import (
     Lab, install_lab_hooks, keep_pins, keep_since, pins_in, read_marker, require_main, setup_local,
@@ -287,6 +287,6 @@ def cmd_add(a):
         git(d, "switch", "-q", branch)
     old = pinned_head(w.top)
     git(w.top, "add", ".gitmodules", path)
-    git(w.top, "commit", "-q", "-m", f"cudl: add {a.name} ({branch})", "--", ".gitmodules", path)
+    git(w.top, "commit", "-q", "-m", trailed(f"cudl: add {a.name} ({branch})"), "--", ".gitmodules", path)
     keep_since(w, old)
     print(f"added {path}, integration branch {branch}")

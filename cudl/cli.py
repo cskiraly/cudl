@@ -12,8 +12,8 @@ import urllib.parse
 from pathlib import Path
 
 from cudl.core import (
-    AGENTS, CudlError, MARKER, busy, changed_paths, commit_selected, common_dir, git, git_ok,
-    git_retry, head_branch, head_sha, is_checkout, lab_changes, lab_lock, one_line, pinned, short,
+    AGENTS, CudlError, MARKER, TRAILERS, busy, changed_paths, commit_selected, common_dir, git, git_ok,
+    git_retry, head_branch, head_sha, is_checkout, lab_changes, lab_lock, one_line, pinned, short, trailed,
 )
 from cudl.lab import LAB_HOOKS, Lab, base_of, cmd_keep, repo_line
 from cudl.journal import build_index, last_session, readable_frontmatter, sessions_dir
@@ -426,7 +426,7 @@ def cmd_feedback(a):
     rel = str(f.relative_to(w.main))
     with lab_lock(w):
         git_retry(w.main, "add", "--", rel)
-        git_retry(w.main, "commit", "-q", "-m", f"cudl feedback: {title}", "--", rel)
+        git_retry(w.main, "commit", "-q", "-m", trailed(f"cudl feedback: {title}"), "--", rel)
     print(f"recorded {rel} in the main lab. It stays there: cudl never sends anything.\n"
           f"Passing it on to cudl's maintainers is the user's to do, by hand, never an agent's:\n"
           f"  1. edit the file to remove anything private ({PRIVATE});\n"
@@ -521,8 +521,13 @@ def main(argv=None):
     here.add_argument("-f", "--feature", dest="sub_feature", metavar="FEATURE", default=argparse.SUPPRESS,
                       help="run in this feature's worktree (or `main`), from anywhere in the lab")
 
-    def command(name, here_too=False, **kw):
-        return sub.add_parser(name, allow_abbrev=False, parents=[here] if here_too else [], **kw)
+    # on the commands that commit in the lab: what a lab's rule may have each lab commit end with
+    trail = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    trail.add_argument("--trailer", action="append", metavar='"TOKEN: VALUE"',
+                       help="end every lab commit this command makes with this trailer, and no code commit (repeatable)")
+
+    def command(name, here_too=False, commits=False, **kw):
+        return sub.add_parser(name, allow_abbrev=False, parents=[here] * here_too + [trail] * commits, **kw)
 
     p = command("init", help="create a cudl")
     p.add_argument("dir")
@@ -541,7 +546,7 @@ def main(argv=None):
     p = command("setup", here_too=True, help="rewrite this worktree's settings.local.json (after a clone or move)")
     p.set_defaults(fn=cmd_setup)
 
-    p = command("add", help="add a code repository as code/<name>")
+    p = command("add", commits=True, help="add a code repository as code/<name>")
     p.add_argument("name")
     p.add_argument("url")
     p.add_argument("-b", "--branch", help="integration branch (default: the checked-out one)")
@@ -549,7 +554,7 @@ def main(argv=None):
                    "(e.g. -b lab --from main), so your merges don't land on upstream's branch")
     p.set_defaults(fn=cmd_add)
 
-    p = command("new", help="start a feature: lab and code worktrees under wt/<feature>")
+    p = command("new", commits=True, help="start a feature: lab and code worktrees under wt/<feature>")
     p.add_argument("feature")
     p.add_argument("-r", "--repo", action="append", help="repo(s) the feature changes (comma list or repeat)")
     p.add_argument("--all", action="store_true", help="branch every repo")
@@ -568,11 +573,11 @@ def main(argv=None):
     p = command("status", here_too=True, help="this worktree: repos, branches, changes; set, clear and page: "
                 "the main lab's STATUS.md, written from each worktree's status")
     ss = p.add_subparsers(dest="action", metavar="{set,clear,page}")
-    q = ss.add_parser("set", parents=[here], allow_abbrev=False, help="replace a section of this worktree's status "
+    q = ss.add_parser("set", parents=[here, trail], allow_abbrev=False, help="replace a section of this worktree's status "
                       "(no text removes it), commit it on main, and write STATUS.md")
     q.add_argument("section", help="Running, Waiting on you, Next, Open, Recently done, or another")
     q.add_argument("text", nargs="*", help="the section's Markdown (`-`: read it from stdin)")
-    q = ss.add_parser("clear", parents=[here], allow_abbrev=False, help="remove a worktree's whole status (a finished "
+    q = ss.add_parser("clear", parents=[here, trail], allow_abbrev=False, help="remove a worktree's whole status (a finished "
                       "feature's, by name)")
     q.add_argument("label", nargs="?", help="main or a feature (default: this worktree)")
     ss.add_parser("page", parents=[here], allow_abbrev=False, help="write STATUS.md again (after changes made with plain git)")
@@ -581,7 +586,7 @@ def main(argv=None):
     p = command("ls", help="all features")
     p.set_defaults(fn=cmd_ls)
 
-    p = command("commit", here_too=True, help="commit code repos, then the lab with the new pins")
+    p = command("commit", here_too=True, commits=True, help="commit code repos, then the lab with the new pins")
     p.add_argument("-m", "--message", action="append",
                    help="message for all; <repo>=<msg> or lab=<msg> for one (repeatable)")
     p.add_argument("-a", "--all", action="store_true", help="stage modified tracked files in code repos")
@@ -592,7 +597,7 @@ def main(argv=None):
                    "instead of every lab change")
     p.set_defaults(fn=cmd_commit)
 
-    p = command("sync", here_too=True, help="in a feature, merge the integration branches and main's lab in (the parent's, if stacked)")
+    p = command("sync", here_too=True, commits=True, help="in a feature, merge the integration branches and main's lab in (the parent's, if stacked)")
     p.add_argument("--reparent", action="store_true", help="the parent was abandoned: follow the integration branches instead")
     p.add_argument("--rebase", action="store_true", help="the parent was rewritten (squash, amend, rebase): move this "
                    "feature's own commits onto it (lab commits made again, re-signed, are followed without it)")
@@ -600,7 +605,7 @@ def main(argv=None):
                    "--rebase, or lab commits made again)")
     p.set_defaults(fn=cmd_sync)
 
-    p = command("finish", help="merge a feature back and remove its worktrees")
+    p = command("finish", commits=True, help="merge a feature back and remove its worktrees")
     p.add_argument("feature", nargs="?")
     p.add_argument("--stack", metavar="TOP", help="finish TOP and the features it is stacked on, bottom-up, syncing "
                    "each one first; rerun after a stop to go on")
@@ -610,7 +615,7 @@ def main(argv=None):
     p.add_argument("--keep", action="store_true", help="merge but keep the worktrees and branches")
     p.set_defaults(fn=cmd_finish)
 
-    p = command("squash", here_too=True, help="in a feature, fold its commits in each owned code repo into one")
+    p = command("squash", here_too=True, commits=True, help="in a feature, fold its commits in each owned code repo into one")
     p.add_argument("-r", "--repo", action="append", help="repo(s) to squash (default: every repo the feature owns)")
     p.add_argument("-m", "--message", action="append", help="message for all; <repo>=<msg> or lab=<msg> for one")
     p.add_argument("--force", action="store_true", help="squash even commits already on a remote-tracking branch")
@@ -662,7 +667,7 @@ def main(argv=None):
     p.add_argument("--codex-sessions", help="Codex sessions directory (default: ~/.codex/sessions)")
     p.set_defaults(fn=cmd_import_sessions)
 
-    p = command("feedback", here_too=True, help="record a note about cudl itself (a file in the main lab's "
+    p = command("feedback", here_too=True, commits=True, help="record a note about cudl itself (a file in the main lab's "
                 "notes/cudl-feedback/); nothing is sent: --link prints how you pass a cleaned entry on, by hand")
     p.add_argument("text", nargs="*")
     p.add_argument("--title")
@@ -683,6 +688,7 @@ def main(argv=None):
     if sub_feature and a.in_feature and sub_feature != a.in_feature:
         ap.error(f"-f {a.in_feature} and -f {sub_feature} name different features")
     a.in_feature = a.in_feature or sub_feature
+    TRAILERS[:] = getattr(a, "trailer", None) or []
     page = None
     try:
         if a.in_feature:

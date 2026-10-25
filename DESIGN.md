@@ -851,7 +851,7 @@ What is shared and what is per feature:
 | code | per feature: a branch in each touched repo | normal feature work; untouched repos stay at main's pin |
 | session logs, plans, feature notes | per feature: the lab branch | merge back on finish; unique file names mean no conflicts |
 | handoff | per feature: `handoff/<feature>.md` | each parallel session resumes its own state; one file per feature, so merging never conflicts |
-| `journal.md` | per feature, merged on finish | findings land with the work that produced them |
+| `journal.md` | per feature, merged on finish | findings land with the work that produced them; both sides append, so a lab merge keeps both sides' lines (a union) |
 | journal `INDEX.md` | generated | rebuilt after merges, so nothing to conflict |
 | memory | shared: one directory in the main worktree | lessons reach every feature at once; one file per memory; Claude Code maintains `MEMORY.md` itself |
 
@@ -946,6 +946,14 @@ its hooks reconcile what plain git did (see "A helper, not a gatekeeper").
 
 - **Code commits carry no trace of the lab**, so they stay clean for upstream.
 - **The lab commit** gets a `Code:` trailer, one line per repo: name, branch, SHA.
+- **The caller's trailers** (a lab's rule can be that each lab commit ends with the session's link,
+  which only the agent knows): `--trailer` on the commands that commit in the lab ends every lab
+  commit the command makes with them (the pins, the logs, the memory on main, sync's merge, finish's
+  checkpoint and merge), and no code commit; one the message has already isn't repeated, whatever a
+  repository's `trailer.*` settings say. `commit` gives the trailers of the lab's message to its other
+  lab commits as well, so a session that ends its lab message with its link needs nothing more there:
+  those whose token has a hyphen (`Claude-Session`, `Signed-off-by`), not a closing line of prose
+  that git would parse as one (`Next: …`). A stopped finish names its rerun with them.
 - **Messages:** the same message goes to every repo by default; `-m client="…" -m lab="…"` sets
   them separately.
 - **Checks first, write second:** a code repo on another branch, unresolved conflicts or a code
@@ -1165,6 +1173,17 @@ Open:
   the other sessions' commits until the user's own commit takes them; reading the running sessions'
   transcripts costs time on long ones (a third of a second on 240 MB), and is done only when memory
   changed.
+- `journal.md` at a lab merge (a lab's feedback, 2026-10-25: 2 of 15 syncs stopped on it alone):
+  sync and finish resolve its content conflict as git's union of both sides, and a lab made from now
+  has `journal.md merge=union` (an older lab's `.gitattributes` is the user's, which `upgrade` doesn't
+  change). A line both sides changed is kept twice, not lost; the entries come ours first, then
+  theirs, not by date; where they meet a blank line can go missing. A deleted journal still stops.
+  A finish rerun after a stop takes `journal.md` only as that union (anything else staged there
+  meanwhile is refused, like any change that isn't the finish's).
+- The caller's trailers (`cudl commit` in detail): the commits the hooks make (a session's end: its
+  log, pins, memory), those of `init`, `split`, `clean-branch` and `import-sessions`, and lab commits
+  made again (the copies keep their messages) get none. A trailer token without a hyphen is taken
+  from `commit`'s lab message only when given with `--trailer`.
 - The known limits in "Sessions: what cudl promises" and "Worktree exits, notices and the memory
   index".
 

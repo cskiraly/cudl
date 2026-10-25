@@ -51,6 +51,11 @@ the memory, journal and handoffs.
   feature's commits into one. When a feature's parent was rewritten, `.cudl/cudl sync -f
   <feature> --rebase` moves the feature's own commits onto it; with `--force` (published commits)
   it's the user's call, like any `--force`.
+- If your lab commits end with a trailer (a session link, say), so do cudl's when you give it to
+  the command that makes them: `--trailer "<Token>: <value>"` on `commit`, `sync`, `finish`, `new`
+  and the others that commit in the lab; never on a code commit. `commit` also takes the trailers
+  your lab message (`-m lab=…`, which keeps them off the code commits) ends with for the other
+  commits it makes.
 - Feedback about cudl itself: `.cudl/cudl feedback "…"` (one file per entry, in the main lab).
   Write it about cudl, with no names, paths or other private details of the work, and tell the user
   you recorded it. Passing it on to cudl's maintainers is the user's, by hand: never open the links
