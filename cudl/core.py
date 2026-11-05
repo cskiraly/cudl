@@ -3,6 +3,7 @@
 """Constants, errors, running git, commits of exact paths, the lab lock, small helpers."""
 
 import fcntl
+import hashlib
 import os
 import re
 import shutil
@@ -13,6 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+# the release this is; between releases, the last one's +dev (tests/test_source.py holds the rule)
+VERSION = "0.2.0"
 MARKER = ".cudl.json"
 # cudl runs only as one file, bin/cudl or a lab's copy of it (.cudl/cudl), which tools/bundle.py builds
 # from these modules: in any of them, __file__ is that file
@@ -31,6 +34,17 @@ RECENT_SESSIONS = 10
 
 class CudlError(Exception):
     pass
+
+
+def build_of(path):
+    """Which cudl a copy of it is: its VERSION, and a hash of the file that tells builds of one version
+    apart (a lab's .cudl/cudl is a copy of bin/cudl, so the two match); None if there is no file."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    m = re.search(rb'^VERSION = "([^"]+)"$', data, re.M)
+    return f"{m.group(1).decode() if m else 'before 0.2.0'} (build {hashlib.sha256(data).hexdigest()[:12]})"
 
 
 def run(cmd, cwd, check=True, input=None, env=None):

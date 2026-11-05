@@ -54,6 +54,8 @@ from pathlib import Path
 # Constants, errors, running git, commits of exact paths, the lab lock, small helpers.
 
 
+# the release this is; between releases, the last one's +dev (tests/test_source.py holds the rule)
+VERSION = "0.2.0"
 MARKER = ".cudl.json"
 # cudl runs only as one file, bin/cudl or a lab's copy of it (.cudl/cudl), which tools/bundle.py builds
 # from these modules: in any of them, __file__ is that file
@@ -72,6 +74,17 @@ RECENT_SESSIONS = 10
 
 class CudlError(Exception):
     pass
+
+
+def build_of(path):
+    """Which cudl a copy of it is: its VERSION, and a hash of the file that tells builds of one version
+    apart (a lab's .cudl/cudl is a copy of bin/cudl, so the two match); None if there is no file."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    m = re.search(rb'^VERSION = "([^"]+)"$', data, re.M)
+    return f"{m.group(1).decode() if m else 'before 0.2.0'} (build {hashlib.sha256(data).hexdigest()[:12]})"
 
 
 def run(cmd, cwd, check=True, input=None, env=None):
@@ -4204,7 +4217,7 @@ def cmd_upgrade(a):
     require_main(w)
     if not TEMPLATE.is_dir():
         raise CudlError("run upgrade from the cudl tool repository")
-    before = tool_files(w.top)
+    before, was = tool_files(w.top), build_of(w.top / ".cudl" / "cudl")
     marks = {rel: file_hash(w.top / rel) for rel in (MARKER, "CLAUDE.md")}  # changed by upgrade_user_file, claude_files
     install_tool(w.top)
     install_lab_hooks(w)
@@ -4230,6 +4243,9 @@ def cmd_upgrade(a):
     wrote = [rel for flag, rel in USER_FILES.items() if upgrade_user_file(w, rel, flag in take)]
     if changed:
         print(f"updated {', '.join(changed)}")
+    now = build_of(w.top / ".cudl" / "cudl")
+    if was != now:
+        print(f".cudl/cudl: {was or 'none'} → {now}")
     paths = changed + wrote + [rel for rel, h in marks.items() if file_hash(w.top / rel) != h]
     differ = [p for _, _, p in status_entries(w.top, *paths)] if paths else []  # not a file put back as committed
     paths = [p for p in paths if any(d == p or d.startswith(p + "/") for d in differ)]
@@ -5268,6 +5284,7 @@ def guard_own_lab(a):
 def main(argv=None):
     # no abbreviated options: the agents' permission rules match the command's text (`* --force*`)
     ap = argparse.ArgumentParser(prog="cudl", description=__doc__.split("\n\n")[0], allow_abbrev=False)
+    ap.add_argument("--version", action="version", version=f"cudl {build_of(__file__)}")
     ap.add_argument("-f", "--feature", dest="in_feature", metavar="FEATURE",
                     help="run the command in this feature's worktree (or `main`), from anywhere in the lab")
     sub = ap.add_subparsers(dest="cmd", required=True)

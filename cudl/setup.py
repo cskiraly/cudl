@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 from cudl.core import (
-    BOOTSTRAP_SKILL, CudlError, GIT, MARKER, TEMPLATE, TOOL_ROOT, git, head_branch, pinned_head,
+    BOOTSTRAP_SKILL, CudlError, GIT, MARKER, build_of, TEMPLATE, TOOL_ROOT, git, head_branch, pinned_head,
     run, status_entries, trailed,
 )
 from cudl.lab import (
@@ -175,7 +175,7 @@ def cmd_upgrade(a):
     require_main(w)
     if not TEMPLATE.is_dir():
         raise CudlError("run upgrade from the cudl tool repository")
-    before = tool_files(w.top)
+    before, was = tool_files(w.top), build_of(w.top / ".cudl" / "cudl")
     marks = {rel: file_hash(w.top / rel) for rel in (MARKER, "CLAUDE.md")}  # changed by upgrade_user_file, claude_files
     install_tool(w.top)
     install_lab_hooks(w)
@@ -201,6 +201,9 @@ def cmd_upgrade(a):
     wrote = [rel for flag, rel in USER_FILES.items() if upgrade_user_file(w, rel, flag in take)]
     if changed:
         print(f"updated {', '.join(changed)}")
+    now = build_of(w.top / ".cudl" / "cudl")
+    if was != now:
+        print(f".cudl/cudl: {was or 'none'} → {now}")
     paths = changed + wrote + [rel for rel, h in marks.items() if file_hash(w.top / rel) != h]
     differ = [p for _, _, p in status_entries(w.top, *paths)] if paths else []  # not a file put back as committed
     paths = [p for p in paths if any(d == p or d.startswith(p + "/") for d in differ)]

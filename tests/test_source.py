@@ -127,6 +127,30 @@ class TestSource(unittest.TestCase):
             (pkg / "stack.py").write_text(text.replace(first, first[:-3] + "\n\nThe second paragraph.\n\"\"\"", 1))
         self.assertIn("# The second paragraph.", self.bundle_with(two_paragraphs))
 
+    def test_the_version_follows_the_releases(self):
+        """VERSION is a release (X.Y.Z): the one being made, newer than the last tag, or the last tag's
+        own. Once bin/cudl differs from that release's, it is X.Y.Z+dev until the next one, so a build
+        never passes for a release it isn't. Needs the release tags (vX.Y.Z) in the checkout."""
+        version = re.search(r'^VERSION = "([^"]+)"$', (ROOT / "cudl/core.py").read_text(), re.M).group(1)
+        m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(\+dev)?", version)
+        self.assertTrue(m, f"VERSION {version!r}: X.Y.Z, or X.Y.Z+dev between releases")
+        mine, dev = tuple(map(int, m.groups()[:3])), bool(m.group(4))
+        p = subprocess.run(["git", "tag", "-l", "v*", "--merged", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+        tags = [tuple(map(int, t[1:].split("."))) for t in p.stdout.split() if re.fullmatch(r"v\d+\.\d+\.\d+", t)]
+        if p.returncode or not tags:
+            self.skipTest("no release tags here")
+        last = max(tags)
+        if mine > last:
+            self.assertFalse(dev, f"{version}: a +dev version follows its release's tag, and v{m.group(1)}."
+                                  f"{m.group(2)}.{m.group(3)} isn't one yet")
+            return
+        self.assertEqual(mine, last, f"VERSION {version} is older than the last release, v{'.'.join(map(str, last))}")
+        tag = "v" + ".".join(map(str, last))
+        released = subprocess.run(["git", "show", f"{tag}:bin/cudl"], cwd=ROOT, capture_output=True).stdout
+        changed = released != (ROOT / "bin/cudl").read_bytes()
+        self.assertEqual(dev, changed, f"bin/cudl differs from {tag}'s: VERSION is {tag[1:]}+dev until the next "
+                                       f"release" if changed else f"bin/cudl is {tag}'s: VERSION is {tag[1:]}")
+
 
 if __name__ == "__main__":
     unittest.main()

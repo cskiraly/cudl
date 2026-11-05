@@ -1,0 +1,73 @@
+# Changes
+
+Releases are tagged `vX.Y.Z`. `cudl --version` says which one you run, and `.cudl/cudl --version`
+which one a lab runs; a build between releases says `X.Y.Z+dev`, after the release it follows.
+
+## 0.2.0 (2026-11-05)
+
+From the labs cudl ran in since 0.1.0: their agents' feedback, and what broke in their syncs and
+finishes.
+
+### New
+
+- **A status page.** `cudl status set [-f <feature>] <section> "<text>"` writes one worktree's part
+  (Running, Waiting on you, Next, Open, Recently done, or any other section) as its own file under
+  the main lab's `status/`, committed on main at once. cudl writes `STATUS.md` from all of them, with
+  each feature's code and last session and the sessions running; `status clear` and `status page` for
+  the rest. Each session writes only its own part, under the lab's lock.
+- **Trailers on cudl's own lab commits.** `--trailer "<Token>: <value>"` on `commit`, `sync`,
+  `finish`, `new`, `squash`, `status set` and `clear`, `feedback` and `add` ends every lab commit the
+  command makes with it (pins, logs, the memory on main, sync's merge, finish's checkpoint and
+  merge), and no code commit. `commit` also takes the trailers its lab message ends with (`-m
+  lab=…`) for the other commits it makes. For a lab whose rule is that every lab commit carries the
+  session's link.
+- **Passing feedback on.** `cudl feedback` says that cudl never sends anything, and `cudl feedback
+  --link <entry>`, once you removed anything private from the entry, prints a search of cudl's issues
+  and a new issue filled in with it, for you to submit.
+- **A version.** `cudl --version`, and `upgrade` says from which build a lab goes to which.
+
+### Changed
+
+- **`journal.md` no longer stops a merge.** A feature and main both append to it, so every sync or
+  finish after both had done so stopped on a conflict. sync and finish now keep both sides' entries
+  (git's union merge, with a note to look where they meet), and a new lab's `.gitattributes` has
+  `journal.md merge=union`, so merges by hand do the same.
+- **`upgrade` prints a commit of its own files alone** (`git add -A -- … && git commit -m 'cudl:
+  upgrade' -- …`) instead of suggesting `cudl commit`, which took in whatever else the lab had under
+  way. It says which files it changed, and asks for Codex's re-trust only when the hooks changed.
+- **sync follows lab commits made again.** When a lab's commits are re-signed, a feature's own lab
+  commits go onto the new copies (no file changes), instead of merging old and new copies.
+- **What isn't a repo under `code/` stays out.** `commit` and `sync` no longer stage an untracked
+  file or clone under `code/` (a build link, say); it doesn't stop a sync or finish, and a finish
+  keeps it in `scratch/`.
+- **Memory another session is writing stays its own.** A commit of main's `memory/` leaves a file that
+  another running session wrote, and this one didn't, for that session's commit or end.
+- **`new` checks signing first**, with a time limit for an SSH agent that never answers, and makes
+  nothing when commits can't be signed.
+- **sync and finish take a session's linked log as it is** when that session works there from
+  elsewhere, instead of stopping on it; what still stops them says whose log it is.
+- **The session start** gives a feature's paths absolute, and notes Go's VCS stamp when a code
+  checkout has a `go.mod`.
+
+### Fixed
+
+- A feature no longer puts an older pin of main's back, for a repo it doesn't own: sync moves those
+  checkouts before its lab merge is committed or stops, `commit` moves a checkout a merge left
+  behind instead of recording it, and `finish` refuses to put one back.
+- `new --from <parent>` with a repo main added after the parent was made.
+- `feedback --link`: the search finds issues (the title's first six whole words), an entry is read
+  from the main lab when run from a feature, and text given with `--link` is refused, not dropped.
+
+### Upgrading
+
+`git pull` in your clone (or `git checkout v0.2.0`), then in each lab `cudl upgrade`, and the
+commit line it prints. A feature gets the new `.cudl/cudl` with `cudl sync -f <feature>`; sync also
+merges each code repo's base into the feature's branch, so sync a feature whose code you hold back on
+purpose by hand. Nothing in the hooks changed: no Codex re-trust. A lab made before 0.2.0 keeps its
+`.gitattributes`; add `journal.md merge=union` to it for merges by hand (cudl's own don't need it).
+
+## 0.1.0 (2026-10-06)
+
+The first release: a lab holding the agents' memory, plans, notes and session journal beside the code
+under development, the code repositories as submodules, features as worktrees at both levels, and
+session hooks for Claude Code and Codex. What it does: `FEATURES.md`.

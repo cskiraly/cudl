@@ -12,7 +12,7 @@ import urllib.parse
 from pathlib import Path
 
 from cudl.core import (
-    AGENTS, CudlError, MARKER, TRAILERS, busy, changed_paths, commit_selected, common_dir, git, git_ok,
+    AGENTS, CudlError, MARKER, TRAILERS, build_of, busy, changed_paths, commit_selected, common_dir, git, git_ok,
     git_retry, head_branch, head_sha, is_checkout, lab_changes, lab_lock, one_line, pinned, short, trailed,
 )
 from cudl.lab import LAB_HOOKS, Lab, base_of, cmd_keep, repo_line
@@ -512,6 +512,7 @@ def guard_own_lab(a):
 def main(argv=None):
     # no abbreviated options: the agents' permission rules match the command's text (`* --force*`)
     ap = argparse.ArgumentParser(prog="cudl", description=__doc__.split("\n\n")[0], allow_abbrev=False)
+    ap.add_argument("--version", action="version", version=f"cudl {build_of(__file__)}")
     ap.add_argument("-f", "--feature", dest="in_feature", metavar="FEATURE",
                     help="run the command in this feature's worktree (or `main`), from anywhere in the lab")
     sub = ap.add_subparsers(dest="cmd", required=True)

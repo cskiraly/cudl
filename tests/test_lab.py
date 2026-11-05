@@ -529,6 +529,21 @@ class TestLab(CudlTest):
         self.assertIn("nothing to commit", out)
         self.assertNotIn("git add", out)
 
+    def test_version_and_the_upgrade_from_one_to_another(self):
+        """cudl had no version: which one a lab ran was told by comparing files."""
+        import hashlib
+        version = re.search(r'^VERSION = "([^"]+)"$', CUDL.read_text(), re.M).group(1)
+        build = hashlib.sha256(CUDL.read_bytes()).hexdigest()[:12]
+        self.assertEqual(self.cudl("--version").stdout.strip(), f"cudl {version} (build {build})")
+        lab_copy = self.w / ".cudl/cudl"
+        self.assertEqual(self.sh(str(lab_copy), "--version").stdout.strip(), f"cudl {version} (build {build})")
+        older = "#!/usr/bin/env python3\n# a copy of cudl from before it had a version\n"
+        lab_copy.write_text(older)
+        old_build = hashlib.sha256(older.encode()).hexdigest()[:12]
+        out = self.cudl("upgrade").stdout
+        self.assertIn(f".cudl/cudl: before 0.2.0 (build {old_build}) → {version} (build {build})", out)
+        self.assertNotIn("→", self.cudl("upgrade").stdout)  # the same build: nothing to say
+
 
 if __name__ == "__main__":
     unittest.main()

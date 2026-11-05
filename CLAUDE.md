@@ -20,6 +20,13 @@ with `python3 -m unittest tests.test_stacks`, one test with `discover tests -k <
 introduces cudl for people: what it is and how you work with it, so it changes only when that does.
 What cudl does is listed in `FEATURES.md` (new behaviour goes there), the design is in `DESIGN.md`.
 
+The version is `VERSION` in `cudl/core.py`: a release's (`X.Y.Z`) in the commit tagged `vX.Y.Z`, and
+`X.Y.Z+dev` once `bin/cudl` changes after it (a test in `tests/test_source.py` insists, given the
+tags). What each release changes is in `CHANGELOG.md`. A release: set `VERSION` to it, give its
+`CHANGELOG.md` section the date, commit; tag that commit with a signed, annotated `vX.Y.Z` ("cudl
+X.Y.Z"); push the branch and the tag; the GitHub release takes the notes from its `CHANGELOG.md`
+section.
+
 - `template/` is copied into other labs. Its `AGENTS.md`, `.agents/` and `.claude/` are not
   instructions for working on this repository (it ships no `CLAUDE.md` or `.claude/skills/`, so
   Claude Code doesn't load them as such; `init` and `upgrade` make those).
