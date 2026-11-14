@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from cudl.core import (
@@ -643,7 +644,14 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
     problems = clean_problems(w, skip=log_leftovers(w))
     if problems:
         raise CudlError("sync: commit first (cudl commit):\n  " + "\n  ".join(problems))
-    check_signing(w.top, "nothing was synced")  # a merge whose commit can't be signed stops it partway
+    # a commit that can't be signed stops it partway: a probe before the first write, for the lab and for
+    # each repo the feature owns (its merges and rebases commit there) that signs another way
+    signers = {}
+    for d in [w.top, *(w.top / r.path for r in repos.values() if head_branch(w.top / r.path) == feat)]:
+        how = git(d, "config", "--get-regexp", r"^(commit\.gpgsign|gpg\..*|user\.signingkey)$", check=False)
+        signers.setdefault(how, d)
+    for d in signers.values():
+        check_signing(d, "nothing was synced")
     parent = lab_parent(w, feat)
     state, done = parent_end(w, feat)
     if state == "abandoned" and not reparent_abandoned:
@@ -805,26 +813,43 @@ def cmd_open(a):
         raise CudlError(f"no feature {a.feature}")
     if a.prompt and a.command:
         raise CudlError("--prompt is the agent's first prompt: with --command, put it in your command")
-    cmd = a.command or AGENTS[a.agent] + (f" {shlex.quote(a.prompt)}" if a.prompt else "")
-    # a new session, not a subagent of the one this may run in: the whole command under the cleared
-    # environment, run by your shell (it can be several, or a builtin of yours); as separate arguments,
-    # which tmux runs as they are, with no shell of its own to read them (fish couldn't)
-    argv = ["env", *(x for v in OPEN_CLEAR for x in ("-u", v)), os.environ.get("SHELL") or "/bin/sh", "-c", cmd]
+    # a new session, not a subagent of the one this may run in: under the cleared environment, the agent
+    # with its prompt as arguments no shell reads (after `--`: a prompt is no option), or your command run
+    # by your shell (it can be several, or a builtin of yours); tmux runs separate arguments as they are
+    what = [os.environ.get("SHELL") or "/bin/sh", "-c", a.command] if a.command else \
+        [AGENTS[a.agent], *(["--", a.prompt] if a.prompt else [])]
+    argv = ["env", *(x for v in OPEN_CLEAR for x in ("-u", v)), *what]
     if a.print:
         print(f"cd {shlex.quote(str(top))} && {shlex.join(argv)}")
         return
     if not shutil.which("tmux"):
         raise CudlError(f"open starts the session in tmux, which isn't here: `cudl open {a.feature} --print` "
                         f"gives the command to run yourself")
-    # a tmux session of its own, detached, so that it takes over no terminal: <lab>-<feature>, with what
-    # tmux would change in a name changed already, so the name said is tmux's
-    name = re.sub(r"[.:]", "_", f"{w.main.name}-{a.feature}")
-    go = f"tmux {'switch-client' if os.environ.get('TMUX') else 'attach'} -t {shlex.quote('=' + name)}"
-    env = {k: v for k, v in os.environ.items() if k not in OPEN_CLEAR}  # for a tmux server this starts, too
+    # a tmux session of its own, detached, so that it takes over no terminal: <lab>-<feature>, in characters
+    # tmux keeps as they are (it changes `.` and `:`, and reads `#{…}`), so the name said is tmux's
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{w.main.name}-{a.feature}")
+    go = f"tmux {'switch-client' if os.environ.get('TMUX') else 'attach'} -t '={name}'"  # quoted: zsh expands =word
+    env = {k: v for k, v in os.environ.items() if k not in OPEN_CLEAR}
+    if os.environ.get("TMUX"):
+        # what tmux takes from the shell that runs it (update-environment: SSH_AUTH_SOCK, DISPLAY), as the
+        # session this runs in has it now, not as an agent's long-lived shell does; a window had the session's
+        for line in run(["tmux", "show-environment"], top, check=False, env=env).stdout.splitlines():
+            k, eq, v = line.partition("=")
+            if eq and k not in OPEN_CLEAR:
+                env[k] = v
+    elif run(["tmux", "list-sessions"], top, check=False, env=env).returncode != 0 and \
+            any(v in os.environ for v in OPEN_CLEAR):
+        raise CudlError(f"no tmux server runs, and one started from an agent's shell would keep its environment "
+                        f"for every tmux session after it: start tmux yourself, then open again, or "
+                        f"`cudl open {a.feature} --print` gives the command to run yourself")
     if run(["tmux", "has-session", "-t", f"={name}"], top, check=False, env=env).returncode == 0:
         raise CudlError(f"tmux session {name} is already there: {go}\n"
                         f"(another session beside it, by hand: `cudl open {a.feature} --print`)")
-    run(["tmux", "new-session", "-d", "-s", name, "-c", str(top), *argv], top, env=env)
+    run(["tmux", "new-session", "-d", "-s", name, "-n", a.feature, "-c", str(top), *argv], top, env=env)
+    time.sleep(0.3)  # a command that fails (not on tmux's PATH, a mistake in -c) ends its session at once
+    if run(["tmux", "has-session", "-t", f"={name}"], top, check=False, env=env).returncode != 0:
+        raise CudlError(f"tmux session {name} ended at once: `cudl open {a.feature} --print` gives its command, "
+                        f"to run where you can see why")
     print(f"opened tmux session {name}, detached: {go}")
 
 

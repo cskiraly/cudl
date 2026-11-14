@@ -306,7 +306,15 @@ top of it. What that exposed, and what cudl does now:
   user's. `cudl open` clears inherited session ids (and what marks a process as Claude Code's), so
   the new session is its own, not a subagent. It starts in a tmux session of its own, `<lab>-<feature>`
   as the user names theirs, detached: a window that took the terminal over sent the user's keystrokes
-  to the new agent when an agent opened it for them (a lab's feedback, 2026-11).
+  to the new agent when an agent opened it for them (a lab's feedback, 2026-11). The agent and its
+  prompt are arguments no shell reads (a `-c` command is your shell's); inside tmux, what tmux takes
+  from the shell that runs it (`update-environment`: `SSH_AUTH_SOCK`) is the current session's; the
+  first tmux server is never started from an agent's shell, whose environment it would keep. Known
+  limits: two labs of one directory name, or features whose names differ only where cudl puts `_`
+  (`v1.2`, `v1_2`), get one name, and the second is pointed at the first's session; outside tmux the
+  new session takes those variables from the shell that ran `open`; a one-word prompt that names a
+  claude subcommand (`update`) runs it, as commander dispatches after `--` too; `--print`'s line is
+  quoted for a POSIX shell, which fish reads the same unless the prompt holds `\\` or `\'`.
 - Deferred: finishing a stack top-down, cleaning up keep refs, carrying keep refs to a backup
   remote, fixup/autosquash. (Rebasing onto a rewritten parent came later: `sync --rebase`.)
 

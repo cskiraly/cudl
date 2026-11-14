@@ -12,8 +12,9 @@ import urllib.parse
 from pathlib import Path
 
 from cudl.core import (
-    AGENTS, CudlError, MARKER, TRAILERS, build_of, busy, changed_paths, commit_selected, common_dir, git, git_ok,
-    git_retry, head_branch, head_sha, is_checkout, lab_changes, lab_lock, one_line, pinned, short, trailed,
+    AGENTS, CudlError, MARKER, TRAILERS, build_of, busy, changed_paths, check_signing, commit_selected, common_dir,
+    git, git_ok, git_retry, head_branch, head_sha, is_checkout, lab_changes, lab_lock, one_line, pinned, short,
+    trailed,
 )
 from cudl.lab import LAB_HOOKS, Lab, base_of, cmd_keep, repo_line
 from cudl.journal import build_index, last_session, readable_frontmatter, sessions_dir
@@ -415,6 +416,7 @@ def cmd_feedback(a):
     d.mkdir(parents=True, exist_ok=True)
     sid = current_session(w)
     where = w.label + (f", session {sid}" if sid else "")
+    check_signing(w.main, "nothing was recorded")  # a commit that waits on a hung signer, stopped, left it staged
     # written under the lab's lock too: written before it, another session's commit could take it in
     with lab_lock(w):
         for n in range(1, 1000):
@@ -430,10 +432,12 @@ def cmd_feedback(a):
             git_retry(w.main, "add", "--", rel)
             git_retry(w.main, "commit", "-q", "-m", trailed(f"cudl feedback: {title}"), "--", rel)
         except CudlError as e:
-            # nothing left half done: an entry left staged, the rerun would record a second time
-            git(w.main, "reset", "-q", "--", rel, check=False)
-            f.unlink()
-            raise CudlError(f"{e}\nnothing recorded: rerun it once that's fixed")
+            # nothing left half done (an entry left staged, the rerun would record a second time), unless a
+            # commit of plain git, which takes no cudl lock, took it in meanwhile: then it is recorded
+            if not git_ok(w.main, "cat-file", "-e", f"HEAD:{rel}"):
+                git(w.main, "reset", "-q", "--", rel, check=False)
+                f.unlink()
+                raise CudlError(f"{e}\nnothing recorded: rerun it once that's fixed")
     print(f"recorded {rel} in the main lab. It stays there: cudl never sends anything.\n"
           f"Passing it on to cudl's maintainers is the user's to do, by hand, never an agent's:\n"
           f"  1. edit the file to remove anything private ({PRIVATE});\n"

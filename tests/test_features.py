@@ -87,12 +87,11 @@ class TestFeatures(CudlTest):
 
     def test_open_agent(self):
         self.cudl("new", "f1")
-        clear = ('env -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID -u CUDL_SESSION_ID -u CLAUDECODE '
-                 '-u CLAUDE_CODE_CHILD_SESSION /bin/sh -c')
+        clear = 'env -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID -u CUDL_SESSION_ID -u CLAUDECODE -u CLAUDE_CODE_CHILD_SESSION'
         sh = {"SHELL": "/bin/sh"}
-        self.assertTrue(self.cudl("open", "f1", "--agent", "codex", "--print", env=sh).stdout.strip().endswith(f"&& {clear} codex"))
-        self.assertTrue(self.cudl("open", "f1", "--print", env=sh).stdout.strip().endswith(f"&& {clear} claude"))
-        # a command of several parts runs whole under the cleared environment
+        self.assertTrue(self.cudl("open", "f1", "--agent", "codex", "--print").stdout.strip().endswith(f"&& {clear} codex"))
+        self.assertTrue(self.cudl("open", "f1", "--print").stdout.strip().endswith(f"&& {clear} claude"))
+        # a command of several parts runs whole under the cleared environment, by your shell
         line = self.cudl("open", "f1", "--print", "-c", "echo $CUDL_SESSION_ID-; echo $CLAUDE_CODE_SESSION_ID-", env=sh).stdout
         out = self.sh("sh", "-c", line, env={"CUDL_SESSION_ID": "x", "CLAUDE_CODE_SESSION_ID": "y"}).stdout
         self.assertEqual(out, "-\n-\n")
@@ -658,17 +657,29 @@ class TestFeatures(CudlTest):
     CLEARED = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CUDL_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION")
 
     def fake_tmux(self):
-        """A tmux (and a claude) on PATH: tmux logs each call, its arguments and which of the cleared
-        variables it got, and has a session only while the file tmux-has exists; claude prints its
-        arguments."""
+        """A tmux (and a claude) on PATH. tmux logs each call: its arguments, which of the cleared variables
+        it got, and its SSH_AUTH_SOCK. Its server runs unless the file tmux-no-server exists; it has our
+        session while tmux-has exists, which new-session makes unless tmux-dies exists (a command that
+        ends at once); show-environment prints tmux-env. claude prints its arguments."""
         bin_dir = self.root / "bin"
         bin_dir.mkdir(exist_ok=True)
         self.tmux_log = self.root / "tmux-calls"
         (bin_dir / "tmux").write_text(
             f"#!{sys.executable}\nimport json, os, sys\n"
+            f"root, args = {str(self.root)!r}, sys.argv[1:]\n"
             f"with open({str(self.tmux_log)!r}, 'a') as f:\n"
-            f"    f.write(json.dumps({{'args': sys.argv[1:], 'env': [v for v in {self.CLEARED!r} if v in os.environ]}}) + '\\n')\n"
-            f"sys.exit(1 if sys.argv[1:2] == ['has-session'] and not os.path.exists({str(self.root / 'tmux-has')!r}) else 0)\n")
+            f"    f.write(json.dumps({{'args': args, 'env': [v for v in {self.CLEARED!r} if v in os.environ],\n"
+            f"                        'sock': os.environ.get('SSH_AUTH_SOCK')}}) + '\\n')\n"
+            f"def there(name):\n"
+            f"    return os.path.exists(os.path.join(root, name))\n"
+            f"if args[0] == 'list-sessions':\n"
+            f"    sys.exit(1 if there('tmux-no-server') else 0)\n"
+            f"if args[0] == 'show-environment' and there('tmux-env'):\n"
+            f"    print(open(os.path.join(root, 'tmux-env')).read(), end='')\n"
+            f"if args[0] == 'has-session':\n"
+            f"    sys.exit(0 if there('tmux-has') else 1)\n"
+            f"if args[0] == 'new-session' and not there('tmux-dies'):\n"
+            f"    open(os.path.join(root, 'tmux-has'), 'w').close()\n")
         (bin_dir / "claude").write_text("#!/bin/sh\nprintf '[%s]\\n' \"$@\"\n")
         for f in bin_dir.iterdir():
             f.chmod(0o755)
@@ -676,6 +687,11 @@ class TestFeatures(CudlTest):
 
     def tmux_calls(self):
         return [json.loads(line) for line in self.tmux_log.read_text().splitlines()]
+
+    def new_session(self):
+        """The arguments of the last new-session; and the session is gone again, for the next open."""
+        (self.root / "tmux-has").unlink(missing_ok=True)
+        return next(c for c in reversed(self.tmux_calls()) if c["args"][0] == "new-session")
 
     def test_open_starts_the_agent_in_a_tmux_session_of_its_own(self):
         """block-building-lab's feedback (11-09, 11-13): open made a tmux window and switched the user's
@@ -685,25 +701,40 @@ class TestFeatures(CudlTest):
         tmux, ids = self.fake_tmux(), dict.fromkeys(self.CLEARED, "parent")
         out = self.cudl("open", "f1", env={**tmux, **ids}).stdout
         calls = self.tmux_calls()
-        self.assertEqual([c["args"] for c in calls][0], ["has-session", "-t", "=wrap-f1"])
-        new = calls[1]["args"]
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(new[:6], ["new-session", "-d", "-s", "wrap-f1", "-c", str(self.w / "wt/f1")])
-        self.assertIn("tmux attach -t =wrap-f1", out)
+        self.assertEqual([c["args"][0] for c in calls], ["list-sessions", "has-session", "new-session", "has-session"])
+        self.assertEqual(calls[1]["args"], ["has-session", "-t", "=wrap-f1"])
+        new = self.new_session()["args"]
+        self.assertEqual(new[:8], ["new-session", "-d", "-s", "wrap-f1", "-n", "f1", "-c", str(self.w / "wt/f1")])
+        self.assertIn("tmux attach -t '=wrap-f1'", out)  # quoted: zsh would expand =wrap-f1 (Codex, Fable)
         # tmux runs without the ids too: a server it starts would hand them to every session after
-        self.assertEqual([c["env"] for c in calls], [[], []])
-        # what runs there is what --print gives, as separate arguments: no shell of tmux's reads them (a
-        # fish there can't), and it starts the agent with none of the variables, not even empty
+        self.assertEqual([c["env"] for c in calls], [[]] * 4)
+        # what runs there is what --print gives, as arguments no shell reads, and the agent gets none of
+        # the variables, not even empty
         printed = self.cudl("open", "f1", "--print").stdout.strip()
-        self.assertEqual(printed, f"cd {self.w / 'wt/f1'} && {shlex.join(new[6:])}")
-        self.assertEqual(new[6], "env")
-        self.assertEqual(self.sh(*new[6:], env={**tmux, **ids}).stdout, "[]\n")  # claude, no arguments
+        self.assertEqual(printed, f"cd {self.w / 'wt/f1'} && {shlex.join(new[8:])}")
+        self.assertEqual(new[8], "env")
+        self.assertEqual(self.sh(*new[8:], env={**tmux, **ids}).stdout, "[]\n")  # claude, no arguments
         self.cudl("open", "f1", "-c", "; ".join(f"echo ${{{v}+set}}-" for v in self.CLEARED), env=tmux)
-        self.assertEqual(self.sh(*self.tmux_calls()[-1]["args"][6:], env=ids).stdout, "-\n" * len(self.CLEARED))
+        self.assertEqual(self.sh(*self.new_session()["args"][8:], env=ids).stdout, "-\n" * len(self.CLEARED))
         # inside tmux: still detached, never a window, and how to get there from inside
         out = self.cudl("open", "f1", env={**tmux, "TMUX": f"{self.root}/tmux-socket,1,0"}).stdout
-        self.assertIn("tmux switch-client -t =wrap-f1", out)
-        self.assertEqual({c["args"][0] for c in self.tmux_calls()}, {"has-session", "new-session"})
+        self.assertIn("tmux switch-client -t '=wrap-f1'", out)
+        self.assertEqual({c["args"][0] for c in self.tmux_calls()},
+                         {"list-sessions", "show-environment", "has-session", "new-session"})
+
+    def test_open_takes_the_tmux_session_s_environment(self):
+        """Fable's code review: new-session takes tmux's update-environment variables from the shell that
+        runs it, an agent's, whose SSH_AUTH_SOCK can be long dead, where the window had the session's."""
+        self.cudl("new", "f1")
+        tmux = self.fake_tmux()
+        (self.root / "tmux-env").write_text("SSH_AUTH_SOCK=/live/agent.1\n-DISPLAY\nCLAUDECODE=1\n")
+        self.cudl("open", "f1", env={**tmux, "TMUX": f"{self.root}/tmux-socket,1,0", "SSH_AUTH_SOCK": "/stale/agent.0"})
+        new = self.new_session()
+        self.assertEqual(new["sock"], "/live/agent.1")
+        self.assertEqual(new["env"], [])
+        # outside tmux there is no session to take it from: the opener's
+        self.cudl("open", "f1", env={**tmux, "SSH_AUTH_SOCK": "/stale/agent.0"})
+        self.assertEqual(self.new_session()["sock"], "/stale/agent.0")
 
     def test_open_leaves_a_session_that_is_already_there(self):
         self.cudl("new", "f1")
@@ -711,28 +742,67 @@ class TestFeatures(CudlTest):
         (self.root / "tmux-has").write_text("")
         p = self.cudl("open", "f1", env=tmux, check=False)
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn("wrap-f1", p.stderr)
-        self.assertIn("tmux attach -t =wrap-f1", p.stderr)
+        self.assertIn("tmux attach -t '=wrap-f1'", p.stderr)
         self.assertIn("--print", p.stderr)  # for another session beside it, by hand
-        self.assertEqual([c["args"][0] for c in self.tmux_calls()], ["has-session"])
+        self.assertEqual([c["args"][0] for c in self.tmux_calls()], ["list-sessions", "has-session"])
+
+    def test_open_says_when_the_session_ended_at_once(self):
+        """Fable's code review: an agent not on the tmux server's PATH, or a mistake in -c, ends the session
+        at once, and open said it had opened it."""
+        self.cudl("new", "f1")
+        tmux = self.fake_tmux()
+        (self.root / "tmux-dies").write_text("")
+        p = self.cudl("open", "f1", env=tmux, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("ended at once", p.stderr)
+        self.assertIn("--print", p.stderr)
+        self.assertNotIn("opened", p.stdout)
+
+    def test_open_won_t_start_a_tmux_server_from_an_agent_s_shell(self):
+        """Fable's code review: a tmux server started by open from an agent's shell keeps that environment
+        (GIT_EDITOR=true, Claude Code's own variables) for every tmux session after it."""
+        self.cudl("new", "f1")
+        tmux = self.fake_tmux()
+        (self.root / "tmux-no-server").write_text("")
+        p = self.cudl("open", "f1", env={**tmux, "CLAUDECODE": "1"}, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("no tmux server", p.stderr)
+        self.assertIn("--print", p.stderr)
+        self.assertNotIn("new-session", [c["args"][0] for c in self.tmux_calls()])
+        self.cudl("open", "f1", env=tmux)  # from your own shell it starts one
+        self.assertEqual(self.new_session()["args"][3], "wrap-f1")
 
     def test_open_gives_the_agent_its_first_prompt(self):
-        """block-building-lab's feedback (11-09): a first prompt needed -c with the agent's command spelled out."""
+        """block-building-lab's feedback (11-09): a first prompt needed -c with the agent's command spelled
+        out. The prompt is the agent's argument after `--` (Codex: `--prompt=--help` gave the help), and no
+        shell reads it (Codex, Fable: fish reads backslashes in quotes its own way)."""
         self.cudl("new", "f1")
         tmux = self.fake_tmux()
         line = self.cudl("open", "f1", "--prompt", "pick up the handoff's next step", "--print").stdout
-        self.assertEqual(self.sh("sh", "-c", line, env=tmux).stdout, "[pick up the handoff's next step]\n")
+        self.assertEqual(self.sh("sh", "-c", line, env=tmux).stdout, "[--]\n[pick up the handoff's next step]\n")
+        line = self.cudl("open", "f1", "--prompt=--help", "--print").stdout
+        self.assertEqual(self.sh("sh", "-c", line, env=tmux).stdout, "[--]\n[--help]\n")
+        prompt = "Explain \\\\server\\share, 'quoted', $HOME and a trailing \\"
+        self.cudl("open", "f1", "--prompt", prompt, env={**tmux, "SHELL": str(self.root / "no-such-shell")})
+        self.assertEqual(self.sh(*self.new_session()["args"][8:], env=tmux).stdout, f"[--]\n[{prompt}]\n")
         p = self.cudl("open", "f1", "--prompt", "x", "-c", "true", check=False)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("--prompt", p.stderr)
 
-    def test_open_names_the_session_as_tmux_does(self):
-        """tmux makes `.` and `:` in a session's name `_`: the name cudl checks and prints is tmux's."""
+    def test_open_names_the_session_as_tmux_keeps_it(self):
+        """tmux changes some characters of a session's name (`.` and `:`), and reads others (`#{…}` is a
+        format): the name is made of letters, digits, `_` and `-`, so it is the one tmux has (Codex, Fable)."""
         self.cudl("new", "v1.2")
         tmux = self.fake_tmux()
         out = self.cudl("open", "v1.2", env=tmux).stdout
-        self.assertEqual([c["args"][2:4] for c in self.tmux_calls()], [["=wrap-v1_2"], ["-s", "wrap-v1_2"]])
-        self.assertIn("=wrap-v1_2", out)
+        self.assertEqual(self.tmux_calls()[1]["args"][2], "=wrap-v1_2")
+        self.assertIn("'=wrap-v1_2'", out)
+        odd = self.root / "odd #{x} lab"
+        self.cudl("init", str(odd), cwd=self.root)
+        self.cudl("new", "f1", cwd=odd)
+        self.new_session()
+        self.cudl("open", "f1", cwd=odd, env=tmux)
+        self.assertEqual(self.new_session()["args"][3], "odd___x__lab-f1")
 
     def test_open_without_tmux_says_to_print_the_command(self):
         self.cudl("new", "f1")
@@ -782,17 +852,44 @@ class TestFeatures(CudlTest):
         (dev / "d").write_text("d\n")
         self.git(dev, "add", "d")
         self.git(dev, "commit", "-qm", "dev moves")
-        (f1 / "code/alpha/x").write_text("x\n")  # f1's own commit: the merge of dev needs one
-        self.cudl("commit", "-A", "-m", "x", cwd=f1)
+        # f1's own commit, by plain git: the merge of dev needs one, and sync records its pin first, so
+        # a probe after that write would let it through (Fable's code review)
+        (f1 / "code/alpha/x").write_text("x\n")
+        self.git(f1 / "code/alpha", "add", "x")
+        self.git(f1 / "code/alpha", "commit", "-qm", "x")
         before = (self.head(f1), self.head(f1 / "code/alpha"))
         p = self.cudl("sync", cwd=f1, check=False, env=self.fake_signer(works=False))
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("nothing was synced", p.stderr)
         self.assertNotIn("merge conflict", p.stderr)
         self.assertEqual((self.head(f1), self.head(f1 / "code/alpha")), before)
+        self.assertNotEqual(self.pin(f1, "code/alpha"), before[1])  # its pin not recorded either
         self.cudl("sync", cwd=f1, env=self.fake_signer())
         self.assertEqual(self.sh("git", "merge-base", "--is-ancestor", self.head(dev), "HEAD", cwd=f1 / "code/alpha",
                                  check=False).returncode, 0)
+
+    def test_sync_checks_the_signer_of_each_repo_it_commits_in(self):
+        """Codex's code review: a code repo can sign with settings of its own (on where the lab's are off,
+        another key); its merge's commit failed, partway, said to be a merge conflict."""
+        self.cudl("new", "f1", "-r", "alpha")
+        f1 = self.w / "wt/f1"
+        dev = self.w / "code/alpha"
+        self.git(dev, "switch", "-q", "dev")
+        (dev / "d").write_text("d\n")
+        self.git(dev, "add", "d")
+        self.git(dev, "commit", "-qm", "dev moves")
+        (f1 / "code/alpha/x").write_text("x\n")
+        self.cudl("commit", "-A", "-m", "x", cwd=f1)
+        env = self.fake_signer(works=False)  # as alpha's own config, the lab's signing off
+        for i in range(int(env["GIT_CONFIG_COUNT"])):
+            self.git(dev, "config", env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+        before = (self.head(f1), self.head(f1 / "code/alpha"))
+        p = self.cudl("sync", cwd=f1, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("nothing was synced", p.stderr)
+        self.assertEqual((self.head(f1), self.head(f1 / "code/alpha")), before)
+        self.assertNotEqual(self.sh("git", "rev-parse", "-q", "--verify", "MERGE_HEAD", cwd=f1 / "code/alpha",
+                                    check=False).returncode, 0)
 
 
 if __name__ == "__main__":

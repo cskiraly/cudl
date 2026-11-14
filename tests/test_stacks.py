@@ -878,8 +878,8 @@ class TestStacks(CudlTest):
         self.sh("git", "merge-base", "--is-ancestor", "main", "feat/c")
 
     def test_a_signing_failure_halfway_leaves_the_lab_branch(self):
-        """A signer that fails on its second signature: the lab branch doesn't move, and a rerun with
-        a working one goes through."""
+        """A signer that fails on its third signature (the first is sync's probe, the second a commit made
+        again): the lab branch doesn't move, and a rerun with a working one goes through."""
         self.stack("p", "c")
         pt, ct = self.w / "wt/p", self.w / "wt/c"
         self.remake(pt, "main")
@@ -887,13 +887,13 @@ class TestStacks(CudlTest):
         env = self.fake_signer()
         counter, once = self.root / "signed", self.root / "sign-once"
         once.write_text(f"#!/bin/sh\nn=$(cat '{counter}' 2>/dev/null || echo 0)\necho $((n + 1)) > '{counter}'\n"
-                        f"[ \"$n\" -ge 1 ] && {{ echo 'no agent' >&2; exit 1; }}\nexec '{self.root / 'signer'}' \"$@\"\n")
+                        f"[ \"$n\" -ge 2 ] && {{ echo 'no agent' >&2; exit 1; }}\nexec '{self.root / 'signer'}' \"$@\"\n")
         once.chmod(0o755)
         key = next(k for k, v in env.items() if v == "gpg.ssh.program")
         env[key.replace("KEY", "VALUE")] = str(once)
         p = self.cudl("sync", cwd=ct, env=env, check=False)
         self.assertNotEqual(p.returncode, 0)
-        self.assertEqual(counter.read_text().strip(), "2")
+        self.assertEqual(counter.read_text().strip(), "3")
         self.assertEqual(self.git(self.w, "rev-parse", "feat/c"), tip)
         self.assertTrue(self.clean(ct))
         self.assertIn("made again", self.cudl("sync", cwd=ct, env=self.fake_signer()).stdout)

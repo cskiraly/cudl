@@ -13,7 +13,9 @@ From the labs' feedback since 0.2.0.
   how to get there (`tmux attach`, or `switch-client` from inside tmux), instead of a window it switched
   your terminal to: when an agent opened a session for you, your keystrokes went to the new agent.
   It works outside tmux too, and leaves a tmux session of that name that is already there.
-  `--prompt` gives the agent its first prompt.
+  `--prompt` gives the agent its first prompt. Inside tmux the new session gets the current session's
+  environment (its SSH agent), as the window did; a session that ends at once is reported, not said
+  to be open; and no tmux server is started from an agent's shell.
 
 ### Fixed
 

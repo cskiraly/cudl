@@ -198,9 +198,14 @@ class TestLab(CudlTest):
 
     def test_feedback_that_couldn_t_be_committed_leaves_nothing(self):
         """Found in block-building-lab's entries (11-13): the commit failed on signing and left the entry
-        written and staged; the rerun, with a working agent, recorded it a second time."""
+        written and staged; the rerun, with a working agent, recorded it a second time. (Signing is now
+        checked first: a hook that stops the commit stands for what fails after that.)"""
         before = self.head(self.w)
-        p = self.cudl("feedback", "a note", check=False, env=self.fake_signer(works=False))
+        hook = self.w / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        p = self.cudl("feedback", "a note", check=False)
+        hook.unlink()
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("nothing recorded", p.stderr)
         self.assertEqual(list((self.w / "notes/cudl-feedback").glob("*.md")), [])
@@ -208,6 +213,44 @@ class TestLab(CudlTest):
         self.assertEqual(self.head(self.w), before)
         self.cudl("feedback", "a note")
         self.assertEqual(len(list((self.w / "notes/cudl-feedback").glob("*-a-note.md"))), 1)
+
+    def test_feedback_checks_signing_before_it_writes(self):
+        """Fable's code review: with a signer that never answers, the commit waits, and a feedback stopped
+        then (a timeout, Ctrl-C) left its entry staged for the rerun to record twice."""
+        pidfile = self.root / "signer.pid"
+        hung = self.root / "hung-signer"
+        hung.write_text(f"#!/bin/sh\necho $$ > '{pidfile}'\nexec sleep 600\n")
+        hung.chmod(0o755)
+        env = dict(self.env, **self.fake_signer(), CUDL_SIGNING_PROBE_TIMEOUT="2")
+        env["GIT_CONFIG_VALUE_2"] = str(hung)
+        self.assertEqual(env["GIT_CONFIG_KEY_2"], "gpg.ssh.program")
+        try:
+            p = subprocess.run([str(CUDL), "feedback", "a note"], cwd=self.w, env=env, text=True,
+                               capture_output=True, timeout=30)
+        finally:
+            if pidfile.exists():
+                self.sh("kill", pidfile.read_text().strip(), check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("nothing was recorded", p.stderr)
+        self.assertEqual(list((self.w / "notes/cudl-feedback").glob("*.md")), [])
+        self.assertTrue(self.clean(self.w))
+
+    def test_feedback_keeps_an_entry_another_commit_took_in(self):
+        """Codex's and Fable's code reviews: another session's plain `git commit` (which takes no cudl lock)
+        between feedback's add and its commit takes the entry in; feedback's own commit then fails, and the
+        rollback deleted an entry already committed."""
+        hook = self.w / ".git/hooks/post-index-change"  # right after feedback's `git add`
+        hook.write_text("#!/bin/sh\nf=$(git diff --cached --name-only --diff-filter=A -- notes/cudl-feedback)\n"
+                        "[ -n \"$f\" ] && git -c core.hooksPath=/dev/null commit -q -m \"another session's\" -- $f\n"
+                        "exit 0\n")
+        hook.chmod(0o755)
+        out = self.cudl("feedback", "a note").stdout
+        hook.unlink()
+        self.assertIn("recorded", out)
+        entries = list((self.w / "notes/cudl-feedback").glob("*-a-note.md"))
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(self.clean(self.w))
+        self.assertEqual(self.git(self.w, "log", "-1", "--format=%s"), "another session's")
 
     def test_feedback_writes_its_entry_under_the_lab_s_lock(self):
         """Codex's review of the plan: written before the lock, an entry could go into another session's

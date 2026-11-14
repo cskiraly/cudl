@@ -172,7 +172,8 @@ def cmd_split(a):
         raise CudlError(f"no commits touch {', '.join(paths)}")
     if a.dry_run:
         if dirty:
-            print("the lab has uncommitted changes: commit them first (cudl commit), the real run won't go past them")
+            print("the lab has uncommitted changes, which this report doesn't check for collisions: commit them "
+                  "(cudl commit) before the real run, which won't go past them")
         print("(dry run: nothing written)")
         return
 
