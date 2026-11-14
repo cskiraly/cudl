@@ -55,7 +55,7 @@ from pathlib import Path
 
 
 # the release this is; between releases, the last one's +dev (tests/test_source.py holds the rule)
-VERSION = "0.2.0"
+VERSION = "0.2.0+dev"
 MARKER = ".cudl.json"
 # cudl runs only as one file, bin/cudl or a lab's copy of it (.cudl/cudl), which tools/bundle.py builds
 # from these modules: in any of them, __file__ is that file
@@ -3003,6 +3003,7 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
     problems = clean_problems(w, skip=log_leftovers(w))
     if problems:
         raise CudlError("sync: commit first (cudl commit):\n  " + "\n  ".join(problems))
+    check_signing(w.top, "nothing was synced")  # a merge whose commit can't be signed stops it partway
     parent = lab_parent(w, feat)
     state, done = parent_end(w, feat)
     if state == "abandoned" and not reparent_abandoned:
@@ -3122,6 +3123,11 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
         merging = not is_ancestor(w.top, follows, "HEAD")
         p = run(GIT + ["merge", "--no-edit", "-m", trailed(f"Merge branch '{main_branch}' into feat/{feat}"), follows],
                 w.top, check=False) if merging else None
+        if merging and p.returncode != 0 and not git_ok(w.top, "rev-parse", "-q", "--verify", "MERGE_HEAD"):
+            # git didn't start it (an untracked file where main has one, say): nothing to resolve or commit
+            raise CudlError(f"lab: git didn't start merging {main_branch}, so nothing of that merge is written:\n"
+                            f"{(p.stderr or p.stdout).strip()}\n"
+                            f"once that's fixed (a file in the way: move it aside), rerun cudl sync")
         follow_pins(w, repos, follows, main_branch)  # before the merge is committed or stops: whatever commits it records these pins
         if merging:
             if p.returncode != 0:
@@ -3147,21 +3153,39 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
     print("in sync")
 
 
+# What a session started from another mustn't inherit, or it passes for that one's subagent: the session
+# ids cudl reads, and what Claude Code sets in its shells to mark what runs there as its own.
+OPEN_CLEAR = PARENT_ENV + ("CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION")
+
+
 def cmd_open(a):
     w = Lab.find()
     top = w.feature_top(a.feature)
     if not top.is_dir():
         raise CudlError(f"no feature {a.feature}")
-    cmd = a.command or AGENTS[a.agent]
-    # a new session, not a subagent of the one this may run in: no session ids in its environment
-    if os.environ.get("TMUX") and not a.print:
-        clear = [x for v in PARENT_ENV for x in ("-e", f"{v}=")]
-        run(["tmux", "new-window", *clear, "-n", a.feature, "-c", str(top), cmd], top)
-        print(f"opened tmux window {a.feature}")
-    else:
-        # the whole command under the cleared environment (it can be several, or a builtin of your shell)
-        print(f"cd {shlex.quote(str(top))} && env {' '.join(f'-u {v}' for v in PARENT_ENV)} "
-              f'"${{SHELL:-/bin/sh}}" -c {shlex.quote(cmd)}')
+    if a.prompt and a.command:
+        raise CudlError("--prompt is the agent's first prompt: with --command, put it in your command")
+    cmd = a.command or AGENTS[a.agent] + (f" {shlex.quote(a.prompt)}" if a.prompt else "")
+    # a new session, not a subagent of the one this may run in: the whole command under the cleared
+    # environment, run by your shell (it can be several, or a builtin of yours); as separate arguments,
+    # which tmux runs as they are, with no shell of its own to read them (fish couldn't)
+    argv = ["env", *(x for v in OPEN_CLEAR for x in ("-u", v)), os.environ.get("SHELL") or "/bin/sh", "-c", cmd]
+    if a.print:
+        print(f"cd {shlex.quote(str(top))} && {shlex.join(argv)}")
+        return
+    if not shutil.which("tmux"):
+        raise CudlError(f"open starts the session in tmux, which isn't here: `cudl open {a.feature} --print` "
+                        f"gives the command to run yourself")
+    # a tmux session of its own, detached, so that it takes over no terminal: <lab>-<feature>, with what
+    # tmux would change in a name changed already, so the name said is tmux's
+    name = re.sub(r"[.:]", "_", f"{w.main.name}-{a.feature}")
+    go = f"tmux {'switch-client' if os.environ.get('TMUX') else 'attach'} -t {shlex.quote('=' + name)}"
+    env = {k: v for k, v in os.environ.items() if k not in OPEN_CLEAR}  # for a tmux server this starts, too
+    if run(["tmux", "has-session", "-t", f"={name}"], top, check=False, env=env).returncode == 0:
+        raise CudlError(f"tmux session {name} is already there: {go}\n"
+                        f"(another session beside it, by hand: `cudl open {a.feature} --print`)")
+    run(["tmux", "new-session", "-d", "-s", name, "-c", str(top), *argv], top, env=env)
+    print(f"opened tmux session {name}, detached: {go}")
 
 
 def push_remote(d, branch, override=None):
@@ -4468,7 +4492,8 @@ def cmd_split(a):
             raise CudlError(f"no branch {cb} in {r.path}")
         if git_ok(w.top, "rev-parse", "-q", "--verify", f"refs/heads/{lb}"):
             raise CudlError(f"lab branch {lb} already exists")
-    if lab_changes(w.top):
+    dirty = lab_changes(w.top)  # a dry run writes nothing: it reports all the same
+    if dirty and not a.dry_run:
         raise CudlError("the lab has uncommitted changes: commit first (cudl commit)")
 
     lab_files = set(git(w.top, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
@@ -4492,6 +4517,8 @@ def cmd_split(a):
     if not any(s["commits"] for s in surveys):
         raise CudlError(f"no commits touch {', '.join(paths)}")
     if a.dry_run:
+        if dirty:
+            print("the lab has uncommitted changes: commit them first (cudl commit), the real run won't go past them")
         print("(dry run: nothing written)")
         return
 
@@ -4556,8 +4583,8 @@ def cmd_split(a):
         # moves the pin to the checked-out code.
         git(w.top, "update-index", "--cacheinfo", f"160000,{imported_pin},{r.path}")
         tree = git(w.top, "write-tree")
-        msg = (f"cudl: split {r.name} {merge} history into the lab\n\n"
-               f"Imported {record['branches'][merge]['commits']} commits touching {', '.join(paths)}.\n")
+        msg = trailed(f"cudl: split {r.name} {merge} history into the lab\n\n"
+                      f"Imported {record['branches'][merge]['commits']} commits touching {', '.join(paths)}.\n")
         sign = ["-S"] if signing_on(w.top) else []  # commit-tree doesn't read commit.gpgsign itself
         merged = run(GIT + ["commit-tree", *sign, tree, "-p", lb, "-p", "HEAD", "-F", "-"], w.top, input=msg).stdout.strip()
         git(w.top, "merge", "--quit")
@@ -4567,7 +4594,7 @@ def cmd_split(a):
     (w.top / SPLITS).write_text(json.dumps(splits, indent=2) + "\n")
     git(w.top, "update-index", "--cacheinfo", f"160000,{head_sha(src)},{r.path}")
     git(w.top, "add", str(SPLITS))
-    git(w.top, "commit", "-q", "-m", f"cudl: record the {r.name} split; pin {r.name} at its checkout")
+    git(w.top, "commit", "-q", "-m", trailed(f"cudl: record the {r.name} split; pin {r.name} at its checkout"))
     keep_pins(w, pins_in(w.top, [lb for _, lb in branches] + ["HEAD"]))
     for cb, lb in branches:
         print(f"{r.name} {cb}: {record['branches'][cb]['commits']} commits as {lb}"
@@ -5187,18 +5214,25 @@ def cmd_feedback(a):
     d.mkdir(parents=True, exist_ok=True)
     sid = current_session(w)
     where = w.label + (f", session {sid}" if sid else "")
-    for n in range(1, 1000):
-        f = d / (f"{now:%Y-%m-%d-%H%M%S}-{slug}" + (f"-{n}" if n > 1 else "") + ".md")
-        try:
-            with open(f, "x") as out:  # exclusive: a concurrent or repeated entry gets its own file
-                out.write(f"# {title}\n\n{now:%Y-%m-%d %H:%M} · from {where}\n\n{text}\n")
-            break
-        except FileExistsError:
-            continue
-    rel = str(f.relative_to(w.main))
+    # written under the lab's lock too: written before it, another session's commit could take it in
     with lab_lock(w):
-        git_retry(w.main, "add", "--", rel)
-        git_retry(w.main, "commit", "-q", "-m", trailed(f"cudl feedback: {title}"), "--", rel)
+        for n in range(1, 1000):
+            f = d / (f"{now:%Y-%m-%d-%H%M%S}-{slug}" + (f"-{n}" if n > 1 else "") + ".md")
+            try:
+                with open(f, "x") as out:  # exclusive: a concurrent or repeated entry gets its own file
+                    out.write(f"# {title}\n\n{now:%Y-%m-%d %H:%M} · from {where}\n\n{text}\n")
+                break
+            except FileExistsError:
+                continue
+        rel = str(f.relative_to(w.main))
+        try:
+            git_retry(w.main, "add", "--", rel)
+            git_retry(w.main, "commit", "-q", "-m", trailed(f"cudl feedback: {title}"), "--", rel)
+        except CudlError as e:
+            # nothing left half done: an entry left staged, the rerun would record a second time
+            git(w.main, "reset", "-q", "--", rel, check=False)
+            f.unlink()
+            raise CudlError(f"{e}\nnothing recorded: rerun it once that's fixed")
     print(f"recorded {rel} in the main lab. It stays there: cudl never sends anything.\n"
           f"Passing it on to cudl's maintainers is the user's to do, by hand, never an agent's:\n"
           f"  1. edit the file to remove anything private ({PRIVATE});\n"
@@ -5400,9 +5434,11 @@ def main(argv=None):
     p.add_argument("args", nargs="*", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_keep)
 
-    p = command("open", help="open a Claude session for a feature (tmux window)")
+    p = command("open", help="start an agent session for a feature, in a tmux session of its own "
+                "(<lab>-<feature>), detached")
     p.add_argument("feature")
     p.add_argument("-a", "--agent", choices=sorted(AGENTS), default="claude", help="agent to start (default: claude)")
+    p.add_argument("--prompt", help="the agent's first prompt")
     p.add_argument("-c", "--command", help="command to run instead of the agent")
     p.add_argument("--print", action="store_true", help="print the command instead")
     p.set_defaults(fn=cmd_open)
@@ -5414,7 +5450,7 @@ def main(argv=None):
     p.add_argument("--yes", action="store_true")
     p.set_defaults(fn=cmd_push)
 
-    p = command("split", help="move a code repo's artifact history (e.g. notes/) into the lab, pinned to the code it described")
+    p = command("split", commits=True, help="move a code repo's artifact history (e.g. notes/) into the lab, pinned to the code it described")
     p.add_argument("repo")
     p.add_argument("--path", action="append", required=True, help="artifact path in the code repo (repeatable)")
     p.add_argument("--rename", action="append", help="OLD=NEW: where an artifact path goes in the lab")

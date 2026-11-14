@@ -7,6 +7,7 @@ import datetime
 import os
 import re
 import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -642,6 +643,7 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
     problems = clean_problems(w, skip=log_leftovers(w))
     if problems:
         raise CudlError("sync: commit first (cudl commit):\n  " + "\n  ".join(problems))
+    check_signing(w.top, "nothing was synced")  # a merge whose commit can't be signed stops it partway
     parent = lab_parent(w, feat)
     state, done = parent_end(w, feat)
     if state == "abandoned" and not reparent_abandoned:
@@ -761,6 +763,11 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
         merging = not is_ancestor(w.top, follows, "HEAD")
         p = run(GIT + ["merge", "--no-edit", "-m", trailed(f"Merge branch '{main_branch}' into feat/{feat}"), follows],
                 w.top, check=False) if merging else None
+        if merging and p.returncode != 0 and not git_ok(w.top, "rev-parse", "-q", "--verify", "MERGE_HEAD"):
+            # git didn't start it (an untracked file where main has one, say): nothing to resolve or commit
+            raise CudlError(f"lab: git didn't start merging {main_branch}, so nothing of that merge is written:\n"
+                            f"{(p.stderr or p.stdout).strip()}\n"
+                            f"once that's fixed (a file in the way: move it aside), rerun cudl sync")
         follow_pins(w, repos, follows, main_branch)  # before the merge is committed or stops: whatever commits it records these pins
         if merging:
             if p.returncode != 0:
@@ -786,21 +793,39 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
     print("in sync")
 
 
+# What a session started from another mustn't inherit, or it passes for that one's subagent: the session
+# ids cudl reads, and what Claude Code sets in its shells to mark what runs there as its own.
+OPEN_CLEAR = PARENT_ENV + ("CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION")
+
+
 def cmd_open(a):
     w = Lab.find()
     top = w.feature_top(a.feature)
     if not top.is_dir():
         raise CudlError(f"no feature {a.feature}")
-    cmd = a.command or AGENTS[a.agent]
-    # a new session, not a subagent of the one this may run in: no session ids in its environment
-    if os.environ.get("TMUX") and not a.print:
-        clear = [x for v in PARENT_ENV for x in ("-e", f"{v}=")]
-        run(["tmux", "new-window", *clear, "-n", a.feature, "-c", str(top), cmd], top)
-        print(f"opened tmux window {a.feature}")
-    else:
-        # the whole command under the cleared environment (it can be several, or a builtin of your shell)
-        print(f"cd {shlex.quote(str(top))} && env {' '.join(f'-u {v}' for v in PARENT_ENV)} "
-              f'"${{SHELL:-/bin/sh}}" -c {shlex.quote(cmd)}')
+    if a.prompt and a.command:
+        raise CudlError("--prompt is the agent's first prompt: with --command, put it in your command")
+    cmd = a.command or AGENTS[a.agent] + (f" {shlex.quote(a.prompt)}" if a.prompt else "")
+    # a new session, not a subagent of the one this may run in: the whole command under the cleared
+    # environment, run by your shell (it can be several, or a builtin of yours); as separate arguments,
+    # which tmux runs as they are, with no shell of its own to read them (fish couldn't)
+    argv = ["env", *(x for v in OPEN_CLEAR for x in ("-u", v)), os.environ.get("SHELL") or "/bin/sh", "-c", cmd]
+    if a.print:
+        print(f"cd {shlex.quote(str(top))} && {shlex.join(argv)}")
+        return
+    if not shutil.which("tmux"):
+        raise CudlError(f"open starts the session in tmux, which isn't here: `cudl open {a.feature} --print` "
+                        f"gives the command to run yourself")
+    # a tmux session of its own, detached, so that it takes over no terminal: <lab>-<feature>, with what
+    # tmux would change in a name changed already, so the name said is tmux's
+    name = re.sub(r"[.:]", "_", f"{w.main.name}-{a.feature}")
+    go = f"tmux {'switch-client' if os.environ.get('TMUX') else 'attach'} -t {shlex.quote('=' + name)}"
+    env = {k: v for k, v in os.environ.items() if k not in OPEN_CLEAR}  # for a tmux server this starts, too
+    if run(["tmux", "has-session", "-t", f"={name}"], top, check=False, env=env).returncode == 0:
+        raise CudlError(f"tmux session {name} is already there: {go}\n"
+                        f"(another session beside it, by hand: `cudl open {a.feature} --print`)")
+    run(["tmux", "new-session", "-d", "-s", name, "-c", str(top), *argv], top, env=env)
+    print(f"opened tmux session {name}, detached: {go}")
 
 
 def push_remote(d, branch, override=None):

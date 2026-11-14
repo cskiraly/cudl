@@ -12,7 +12,7 @@ from pathlib import Path
 
 from cudl.core import (
     CudlError, GIT, MARKER, check_signing, conflicted, git, git_ok, git_retry, head_sha,
-    is_checkout, lab_changes, mib, one_line, run, short, signing_on, under,
+    is_checkout, lab_changes, mib, one_line, run, short, signing_on, trailed, under,
 )
 from cudl.lab import Lab, keep_pins, pins_in, require_main
 from cudl.journal import build_index, session_file, session_path, sessions_dir, write_frontmatter
@@ -146,7 +146,8 @@ def cmd_split(a):
             raise CudlError(f"no branch {cb} in {r.path}")
         if git_ok(w.top, "rev-parse", "-q", "--verify", f"refs/heads/{lb}"):
             raise CudlError(f"lab branch {lb} already exists")
-    if lab_changes(w.top):
+    dirty = lab_changes(w.top)  # a dry run writes nothing: it reports all the same
+    if dirty and not a.dry_run:
         raise CudlError("the lab has uncommitted changes: commit first (cudl commit)")
 
     lab_files = set(git(w.top, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
@@ -170,6 +171,8 @@ def cmd_split(a):
     if not any(s["commits"] for s in surveys):
         raise CudlError(f"no commits touch {', '.join(paths)}")
     if a.dry_run:
+        if dirty:
+            print("the lab has uncommitted changes: commit them first (cudl commit), the real run won't go past them")
         print("(dry run: nothing written)")
         return
 
@@ -234,8 +237,8 @@ def cmd_split(a):
         # moves the pin to the checked-out code.
         git(w.top, "update-index", "--cacheinfo", f"160000,{imported_pin},{r.path}")
         tree = git(w.top, "write-tree")
-        msg = (f"cudl: split {r.name} {merge} history into the lab\n\n"
-               f"Imported {record['branches'][merge]['commits']} commits touching {', '.join(paths)}.\n")
+        msg = trailed(f"cudl: split {r.name} {merge} history into the lab\n\n"
+                      f"Imported {record['branches'][merge]['commits']} commits touching {', '.join(paths)}.\n")
         sign = ["-S"] if signing_on(w.top) else []  # commit-tree doesn't read commit.gpgsign itself
         merged = run(GIT + ["commit-tree", *sign, tree, "-p", lb, "-p", "HEAD", "-F", "-"], w.top, input=msg).stdout.strip()
         git(w.top, "merge", "--quit")
@@ -245,7 +248,7 @@ def cmd_split(a):
     (w.top / SPLITS).write_text(json.dumps(splits, indent=2) + "\n")
     git(w.top, "update-index", "--cacheinfo", f"160000,{head_sha(src)},{r.path}")
     git(w.top, "add", str(SPLITS))
-    git(w.top, "commit", "-q", "-m", f"cudl: record the {r.name} split; pin {r.name} at its checkout")
+    git(w.top, "commit", "-q", "-m", trailed(f"cudl: record the {r.name} split; pin {r.name} at its checkout"))
     keep_pins(w, pins_in(w.top, [lb for _, lb in branches] + ["HEAD"]))
     for cb, lb in branches:
         print(f"{r.name} {cb}: {record['branches'][cb]['commits']} commits as {lb}"

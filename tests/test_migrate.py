@@ -250,6 +250,35 @@ class TestMigrate(CudlTest):
         self.cudl("split", "alpha", "--path", "memory/")
         self.assertEqual(self.git(self.w, "show", "HEAD:memory/MEMORY.md"), "- [a](a.md) — a")
 
+    # --- the labs' feedback, November ---
+
+    def test_split_dry_run_reports_with_uncommitted_changes(self):
+        """stark-mempool-lab's feedback (10-28): the dry run refused while the only change was the running
+        session's own new log, so a report that writes nothing needed a commit first."""
+        self.mixed_history()
+        (self.w / "journal/sessions/2026-10-28-main-aaaa1111.md").write_text("a running session's log\n")
+        before = self.head(self.w)
+        out = self.cudl("split", "alpha", "--path", "notes/", "--dry-run").stdout
+        self.assertIn("(dry run: nothing written)", out)
+        self.assertIn("uncommitted changes", out)  # which the real run won't go past
+        self.assertEqual(self.head(self.w), before)
+        self.assertEqual(self.git(self.w, "branch", "--list", "split/*"), "")
+        p = self.cudl("split", "alpha", "--path", "notes/", check=False)
+        self.assertIn("uncommitted changes", p.stderr)
+        self.assertEqual(self.head(self.w), before)
+        self.assertEqual(self.git(self.w, "branch", "--list", "split/*"), "")
+
+    def test_split_takes_the_trailer(self):
+        """stark-mempool-lab's feedback (10-28): split's two lab commits, its merge and its record, couldn't
+        end with the session's trailer as the lab's other commits do."""
+        self.mixed_history()
+        self.cudl("split", "alpha", "--path", "notes/", "--trailer", "X-Session: s1")
+        merge, record = (self.git(self.w, "log", "-1", "--format=%B", ref) for ref in ("HEAD~1", "HEAD"))
+        self.assertTrue(merge.startswith("cudl: split alpha dev history into the lab\n"))
+        self.assertTrue(merge.endswith("\nX-Session: s1"))
+        self.assertTrue(record.startswith("cudl: record the alpha split"))
+        self.assertTrue(record.endswith("\nX-Session: s1"))
+
 
 if __name__ == "__main__":
     unittest.main()

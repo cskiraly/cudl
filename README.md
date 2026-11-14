@@ -64,7 +64,8 @@ Claude Code and Codex share the lab: the same instructions, skills, memory, jour
    session.
 2. **Talk, plan, build.** Plans go to `plans/`. When it's time to change code, the agent starts a
    feature (`cudl new dial-fix -r myrepo`), or you ask for one. To work on several things at once,
-   `cudl open dial-fix` starts another agent in a feature, in a tmux window.
+   `cudl open dial-fix` starts another agent in a feature, in a tmux session of its own
+   (`<lab>-dial-fix`) for you to attach to.
 3. **The agent commits as it goes,** code and notes together. Plain git works too, at both levels.
 4. **Wrap up** before you leave: ask for `/wrap` (`$wrap` in Codex). The agent fills in the
    session's log (what was done, what was learned, the dead ends), rewrites the handoff and

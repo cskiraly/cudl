@@ -3,6 +3,29 @@
 Releases are tagged `vX.Y.Z`. `cudl --version` says which one you run, and `.cudl/cudl --version`
 which one a lab runs; a build between releases says `X.Y.Z+dev`, after the release it follows.
 
+## Unreleased
+
+From the labs' feedback since 0.2.0.
+
+### Changed
+
+- **`open` starts the session in a tmux session of its own,** `<lab>-<feature>`, detached, and says
+  how to get there (`tmux attach`, or `switch-client` from inside tmux), instead of a window it switched
+  your terminal to: when an agent opened a session for you, your keystrokes went to the new agent.
+  It works outside tmux too, and leaves a tmux session of that name that is already there.
+  `--prompt` gives the agent its first prompt.
+
+### Fixed
+
+- `sync`: a lab merge git won't start (an untracked file where main now has one) stops with git's
+  reason, instead of failing at its commit with "nothing added to commit". And with commit signing on,
+  sync checks that signing works before it writes anything: a dead agent socket stopped it partway,
+  reported as a merge conflict.
+- `split --dry-run` reports while the lab has uncommitted changes (a running session's new log), and
+  `split` takes `--trailer` for its two lab commits.
+- `feedback`: an entry whose commit fails is taken out again, so the rerun records it once, not twice;
+  it is written under the lab's lock, so another session's commit can't take it in first.
+
 ## 0.2.0 (2026-11-05)
 
 From the labs cudl ran in since 0.1.0: their agents' feedback, and what broke in their syncs and

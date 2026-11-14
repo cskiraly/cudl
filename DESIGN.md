@@ -303,7 +303,10 @@ top of it. What that exposed, and what cudl does now:
   abandoned parent stops `sync` until `--reparent`.
 - **Who runs what:** a table in `AGENTS.md`. Agents may run `new`, `squash`, `keep`, `sync`,
   `commit`, and `open` when asked; `finish`, `push`, `upgrade`, `split`, `clean-branch` are the
-  user's. `cudl open` clears inherited session ids, so the new session is its own, not a subagent.
+  user's. `cudl open` clears inherited session ids (and what marks a process as Claude Code's), so
+  the new session is its own, not a subagent. It starts in a tmux session of its own, `<lab>-<feature>`
+  as the user names theirs, detached: a window that took the terminal over sent the user's keystrokes
+  to the new agent when an agent opened it for them (a lab's feedback, 2026-11).
 - Deferred: finishing a stack top-down, cleaning up keep refs, carrying keep refs to a backup
   remote, fixup/autosquash. (Rebasing onto a rewritten parent came later: `sync --rebase`.)
 
@@ -932,7 +935,7 @@ its hooks reconcile what plain git did (see "A helper, not a gatekeeper").
 | command | does |
 | --- | --- |
 | `cudl new <feat> -r client,experiments [--base …]` | lab worktree and branch `feat/<feat>`, plus a code worktree and branch `<feat>` in each listed repo |
-| `cudl open <feat>` | a tmux window in that worktree running `claude`: one command per parallel session |
+| `cudl open <feat>` | a tmux session `<lab>-<feat>` of its own, detached, running `claude` in that worktree (`--prompt` gives it a first prompt): one command per parallel session |
 | `cudl ls` | every feature: branches, dirty state at both levels, ahead/behind, last session and its outcome |
 | `cudl commit -m …` | commit each dirty code repo, then the lab with the pointer bumps and artifacts |
 | `cudl sync` | in a feature: merge the integration branches into the feature's code branches and main into `feat/<feat>`, move pinned repos to main's pins (an older pin of main's left by an earlier merge too) |

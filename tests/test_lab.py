@@ -1,10 +1,13 @@
 """End-to-end tests of cudl. The lab itself: init, add, setup, install, upgrade, the template,
 pins and their keep refs, the lab's git hooks, feedback."""
 
+import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -192,6 +195,38 @@ class TestLab(CudlTest):
         for _ in range(2):
             self.cudl("feedback", "same words")
         self.assertEqual(len(list((self.w / "notes/cudl-feedback").glob("*-same-words*.md"))), 2)
+
+    def test_feedback_that_couldn_t_be_committed_leaves_nothing(self):
+        """Found in block-building-lab's entries (11-13): the commit failed on signing and left the entry
+        written and staged; the rerun, with a working agent, recorded it a second time."""
+        before = self.head(self.w)
+        p = self.cudl("feedback", "a note", check=False, env=self.fake_signer(works=False))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("nothing recorded", p.stderr)
+        self.assertEqual(list((self.w / "notes/cudl-feedback").glob("*.md")), [])
+        self.assertTrue(self.clean(self.w))
+        self.assertEqual(self.head(self.w), before)
+        self.cudl("feedback", "a note")
+        self.assertEqual(len(list((self.w / "notes/cudl-feedback").glob("*-a-note.md"))), 1)
+
+    def test_feedback_writes_its_entry_under_the_lab_s_lock(self):
+        """Codex's review of the plan: written before the lock, an entry could go into another session's
+        commit (one holding the lock), and feedback's own commit then failed; the rollback would have
+        deleted an entry already committed."""
+        lock = open(self.w / ".git/cudl.lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)  # another session's commit, under way
+        p = subprocess.Popen([str(CUDL), "feedback", "a note"], cwd=self.w, env=self.env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            time.sleep(2)
+            self.assertEqual(list((self.w / "notes/cudl-feedback").glob("*.md")), [])
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.close()
+            out, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(len(list((self.w / "notes/cudl-feedback").glob("*-a-note.md"))), 1)
+        self.assertTrue(self.clean(self.w))
 
     def test_chained_rewrite_hook_gets_every_line(self):
         hooks = Path(self.git(self.w, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "hooks"

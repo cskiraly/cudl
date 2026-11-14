@@ -35,6 +35,7 @@ class CudlTest(unittest.TestCase):
         self.env = dict(os.environ, GIT_CONFIG_GLOBAL=str(gitconfig), GIT_CONFIG_NOSYSTEM="1",
                         HOME=str(self.root))
         self.env.pop("TMUX", None)
+        self.env["TMUX_TMPDIR"] = str(self.root)  # a tmux a test runs by mistake is never the user's
         for var in ("CLAUDE_PROJECT_DIR", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CUDL_SESSION_ID",
                     "CLAUDE_ENV_FILE"):
             self.env.pop(var, None)  # the session running the tests must not look like a parent, nor be written to

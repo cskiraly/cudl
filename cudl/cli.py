@@ -415,18 +415,25 @@ def cmd_feedback(a):
     d.mkdir(parents=True, exist_ok=True)
     sid = current_session(w)
     where = w.label + (f", session {sid}" if sid else "")
-    for n in range(1, 1000):
-        f = d / (f"{now:%Y-%m-%d-%H%M%S}-{slug}" + (f"-{n}" if n > 1 else "") + ".md")
-        try:
-            with open(f, "x") as out:  # exclusive: a concurrent or repeated entry gets its own file
-                out.write(f"# {title}\n\n{now:%Y-%m-%d %H:%M} · from {where}\n\n{text}\n")
-            break
-        except FileExistsError:
-            continue
-    rel = str(f.relative_to(w.main))
+    # written under the lab's lock too: written before it, another session's commit could take it in
     with lab_lock(w):
-        git_retry(w.main, "add", "--", rel)
-        git_retry(w.main, "commit", "-q", "-m", trailed(f"cudl feedback: {title}"), "--", rel)
+        for n in range(1, 1000):
+            f = d / (f"{now:%Y-%m-%d-%H%M%S}-{slug}" + (f"-{n}" if n > 1 else "") + ".md")
+            try:
+                with open(f, "x") as out:  # exclusive: a concurrent or repeated entry gets its own file
+                    out.write(f"# {title}\n\n{now:%Y-%m-%d %H:%M} · from {where}\n\n{text}\n")
+                break
+            except FileExistsError:
+                continue
+        rel = str(f.relative_to(w.main))
+        try:
+            git_retry(w.main, "add", "--", rel)
+            git_retry(w.main, "commit", "-q", "-m", trailed(f"cudl feedback: {title}"), "--", rel)
+        except CudlError as e:
+            # nothing left half done: an entry left staged, the rerun would record a second time
+            git(w.main, "reset", "-q", "--", rel, check=False)
+            f.unlink()
+            raise CudlError(f"{e}\nnothing recorded: rerun it once that's fixed")
     print(f"recorded {rel} in the main lab. It stays there: cudl never sends anything.\n"
           f"Passing it on to cudl's maintainers is the user's to do, by hand, never an agent's:\n"
           f"  1. edit the file to remove anything private ({PRIVATE});\n"
@@ -628,9 +635,11 @@ def main(argv=None):
     p.add_argument("args", nargs="*", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_keep)
 
-    p = command("open", help="open a Claude session for a feature (tmux window)")
+    p = command("open", help="start an agent session for a feature, in a tmux session of its own "
+                "(<lab>-<feature>), detached")
     p.add_argument("feature")
     p.add_argument("-a", "--agent", choices=sorted(AGENTS), default="claude", help="agent to start (default: claude)")
+    p.add_argument("--prompt", help="the agent's first prompt")
     p.add_argument("-c", "--command", help="command to run instead of the agent")
     p.add_argument("--print", action="store_true", help="print the command instead")
     p.set_defaults(fn=cmd_open)
@@ -642,7 +651,7 @@ def main(argv=None):
     p.add_argument("--yes", action="store_true")
     p.set_defaults(fn=cmd_push)
 
-    p = command("split", help="move a code repo's artifact history (e.g. notes/) into the lab, pinned to the code it described")
+    p = command("split", commits=True, help="move a code repo's artifact history (e.g. notes/) into the lab, pinned to the code it described")
     p.add_argument("repo")
     p.add_argument("--path", action="append", required=True, help="artifact path in the code repo (repeatable)")
     p.add_argument("--rename", action="append", help="OLD=NEW: where an artifact path goes in the lab")
