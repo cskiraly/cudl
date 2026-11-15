@@ -62,6 +62,115 @@ class TestMigrate(CudlTest):
         self.assertEqual(len(mine), 1)
         self.assertIn("ended:", mine[0].read_text())
 
+    def test_import_sessions_leaves_out_an_excluded_directory(self):
+        """Another line of work's sessions, in a worktree below the repo: `--exclude` leaves them out
+        (segmentation-lab's migration, 10-05: 7 sessions of another line of work came in)."""
+        dirs = self.fake_history()
+        out = self.cudl("import-sessions", "/x/client", "--exclude", "/x/client/.claude/worktrees", *dirs).stdout
+        self.assertIn("2 to import", out)
+        self.assertNotIn("bbbb2222", out)
+        self.assertFalse(list((self.w / "journal/sessions").glob("*-bbbb2222.md")))
+        self.assertTrue(list((self.w / "journal/sessions").glob("*-aaaa1111.md")))
+
+    def test_split_leaves_out_an_excluded_path(self):
+        """`--exclude` leaves out a path under the split's (another line of work's notes): the survey
+        counts without it, the import has none of it, commits that touched only it go, every pin is the
+        code commit's, with `--rename` too (filter-repo renames before its callback, Codex's plan review);
+        the record keeps the exclude."""
+        notes = self.mixed_history()
+        args = ["split", "alpha", "--path", "notes/", "--exclude", "notes/b.md", "--rename", "notes/=research/"]
+        dry = self.cudl(*args, "--dry-run").stdout
+        self.assertIn("4 commits touch", dry)
+        self.cudl(*args)
+        imported = self.split_commits("split/alpha/dev")
+        self.assertEqual([t for t, _, _ in imported],
+                         ["notes: first finding", "code and notes: three", "notes: meanwhile on dev", "notes: move a"])
+        self.assertTrue(all(origin == pin for _, origin, pin in imported))
+        self.assertTrue(all(origin in notes for _, origin, _ in imported))
+        for sha in self.git(self.w, "rev-list", "split/alpha/dev").split():
+            self.assertFalse([p for p in self.git(self.w, "ls-tree", "-r", "--name-only", sha).split() if p.endswith("b.md")])
+        self.assertEqual(sorted(self.git(self.w, "ls-tree", "-r", "--name-only", "split/alpha/dev", "research").split()),
+                         ["research/c.md", "research/sub/a.md"])  # renamed, as without the exclude
+        manifest = json.loads((self.w / ".cudl/splits.json").read_text())
+        self.assertEqual(manifest["imports"][0]["excludes"], ["notes/b.md"])
+        self.assertTrue(self.clean(self.w))
+
+    def test_split_excludes_a_directory_not_its_namesakes(self):
+        """`--exclude notes/other/` leaves out that directory, not `notes/others/` nor a file `notes/other`,
+        in the survey and the import alike (the code review: git's pathspec and the Python side disagreed
+        on a trailing slash); a `--rename` whose sides don't both end in `/` is refused, as filter-repo
+        does without an exclude."""
+        a = self.w / "code/alpha"
+        for name in ("notes/other", "notes/others/y.md", "notes/keep.md"):
+            (a / name).parent.mkdir(parents=True, exist_ok=True)
+            (a / name).write_text(name + "\n")
+            self.git(a, "add", name)
+            self.git(a, "commit", "-q", "-m", f"add {name}")
+        self.git(a, "rm", "-q", "notes/other")
+        (a / "notes/other").mkdir()
+        (a / "notes/other/x.md").write_text("x\n")
+        self.git(a, "add", "notes/other/x.md")
+        self.git(a, "commit", "-q", "-m", "notes/other becomes a directory")
+        self.cudl("commit", "-m", "pin alpha")
+        p = self.cudl("split", "alpha", "--path", "notes/", "--exclude", "notes/other/", "--rename", "notes/=research",
+                      check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("--rename", p.stderr)
+        dry = self.cudl("split", "alpha", "--path", "notes/", "--exclude", "notes/other/", "--dry-run").stdout
+        self.cudl("split", "alpha", "--path", "notes/", "--exclude", "notes/other/")
+        imported = self.split_commits("split/alpha/dev")
+        self.assertIn(f"{len(imported)} commits touch", dry)
+        names = {n for sha in self.git(self.w, "rev-list", "split/alpha/dev").split()
+                 for n in self.git(self.w, "ls-tree", "-r", "--name-only", sha, "notes").split()}
+        self.assertEqual(names, {"notes/other", "notes/others/y.md", "notes/keep.md"})
+
+    def test_import_sessions_refuses_an_exclude_under_no_root(self):
+        """A relative `--exclude` resolves against the shell's directory and matched nothing, silently (the
+        code review): one that isn't under a path given is refused."""
+        dirs = self.fake_history()
+        p = self.cudl("import-sessions", "/x/client", "--exclude", ".claude/worktrees", *dirs, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("--exclude", p.stderr)
+
+    def test_split_refuses_a_branch_the_exclude_empties(self):
+        """A requested branch with nothing left once the excluded path is out is named, not imported empty
+        (Codex's plan review)."""
+        self.mixed_history()
+        a = self.w / "code/alpha"
+        self.git(a, "switch", "-q", "-c", "other", self.git(a, "rev-list", "--max-parents=0", "dev"))
+        (a / "notes/other").mkdir(parents=True)
+        (a / "notes/other/x.md").write_text("x\n")
+        self.git(a, "add", "notes")
+        self.git(a, "commit", "-q", "-m", "another line of work")
+        self.git(a, "switch", "-q", "dev")
+        p = self.cudl("split", "alpha", "--path", "notes/", "--exclude", "notes/other/", "--branch", "dev",
+                      "--branch", "other", "--dry-run", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("other has no commits", p.stderr)
+
+    def test_renaming_a_code_repo_by_the_documented_steps(self):
+        """Renaming a code repo, by the steps in the cudl skill (the user's; my-little-eth-node's feedback,
+        09-29): the repo again under its new name, from the old one's checkout, then the old one out. Its
+        git dir stays, so the old lab commits' pins are still there; cudl works with the new name."""
+        old_pin = self.work(self.w, "beta", "b", "1\n", "beta's work")
+        url = self.git(self.w, "config", "-f", ".gitmodules", "submodule.beta.url")
+        self.cudl("add", "beta2", str(self.w / "code/beta"), "-b", "main")
+        self.git(self.w, "rm", "-q", "code/beta")  # before .gitmodules changes: git rm wants it as staged
+        self.git(self.w, "config", "-f", ".gitmodules", "submodule.beta2.url", url)
+        self.git(self.w, "submodule", "sync", "-q", "--", "code/beta2")
+        self.git(self.w / "code/beta2", "remote", "set-url", "origin", url)
+        self.cudl("commit", "-m", "beta is beta2 now")
+        self.assertEqual(self.pin(self.w, "code/beta2"), old_pin)
+        self.assertIn("beta2", self.cudl("status").stdout)
+        # (its core.worktree names the checkout that went: --work-tree for a look inside)
+        self.sh("git", "--git-dir", str(self.w / ".git/modules/beta"), "--work-tree", str(self.root), "cat-file",
+                "-e", old_pin)
+        self.cudl("new", "f1", "-r", "beta2")
+        self.work(self.w / "wt/f1", "beta2", "c", "1\n", "work under the new name")
+        self.cudl("finish", "f1")
+        self.assertIn("no longer in the lab (code/beta)", self.cudl("keep", "--check").stdout)
+        self.assertTrue(self.clean(self.w))
+
     def test_split_moves_artifact_history_with_pins(self):
         notes = self.mixed_history()
         dry = self.cudl("split", "alpha", "--path", "notes/", "--rename", "notes/=research/", "--dry-run").stdout

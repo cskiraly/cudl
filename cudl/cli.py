@@ -658,6 +658,8 @@ def main(argv=None):
     p = command("split", commits=True, help="move a code repo's artifact history (e.g. notes/) into the lab, pinned to the code it described")
     p.add_argument("repo")
     p.add_argument("--path", action="append", required=True, help="artifact path in the code repo (repeatable)")
+    p.add_argument("--exclude", action="append", help="a path under --path to leave out: another line of work's "
+                   "(repeatable)")
     p.add_argument("--rename", action="append", help="OLD=NEW: where an artifact path goes in the lab")
     p.add_argument("--branch", action="append", help="CODE[=LAB]: code branch to import (default: the integration "
                    "branch), as lab branch LAB (default: split/<repo>/<branch>)")
@@ -676,6 +678,8 @@ def main(argv=None):
 
     p = command("import-sessions", help="index Claude Code and Codex sessions from before the lab, as legacy journal entries")
     p.add_argument("path", nargs="+", help="directories the old sessions ran in (worktrees below them are included)")
+    p.add_argument("--exclude", action="append", help="a directory below them whose sessions to leave out (another "
+                   "line of work's worktree; repeatable)")
     p.add_argument("--dry-run", action="store_true", help="list what would be imported")
     p.add_argument("--claude-projects", help="Claude Code projects directory (default: ~/.claude/projects)")
     p.add_argument("--codex-sessions", help="Codex sessions directory (default: ~/.codex/sessions)")

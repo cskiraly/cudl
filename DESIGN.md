@@ -1005,7 +1005,7 @@ restores it on clone.
 
 ## Splitting a repo: `cudl split`
 
-`cudl split <repo> --path notes/ [--rename OLD=NEW] [--branch CODE[=LAB]] [--dry-run]` moves the
+`cudl split <repo> --path notes/ [--exclude PATH] [--rename OLD=NEW] [--branch CODE[=LAB]] [--dry-run]` moves the
 history of artifact paths from a code repo into the lab, as if the lab had existed from the start.
 Each imported lab commit keeps the original author, dates and message, holds the artifacts as they
 were at that commit (renamed into the lab layout if asked), and **pins `code/<repo>` to the
@@ -1040,6 +1040,16 @@ How:
   of the submodule, since a clone of the lab elsewhere can't check out those pins until the code
   is pushed.
 - Path filtering doesn't follow renames: list a path's former names with more `--path`.
+- `--exclude` leaves out a path under the `--path`s (another line of work sharing the repo), with git's
+  pathspec semantics everywhere (`x/` a directory only, `x` that file or directory): the survey filters
+  with git's `:(exclude)` where git takes one (`rev-list`) and in Python where it doesn't (`ls-tree -z`).
+  In the first filter-repo pass a filename callback drops it, on the code repo's own names, and applies
+  the renames itself (filter-repo renames before calling it): each rename in turn, a plain prefix, as
+  `--path-rename` does, both sides ending in `/` or neither. One pass, so `Split-from` stays the code
+  commit. A requested branch with no commits left is refused, named. The record keeps the excludes.
+  Excludes don't follow renames either: an excluded directory's former name needs its own `--exclude`.
+- The survey's numbers are those of `git log -- <paths>`, with git's history simplification: a merge
+  filter-repo keeps can be left out of the count; they describe the import closely, not exactly.
 - The code repo keeps its history; stopping it from carrying the artifacts from now on is one
   `git rm -r` commit, and a clean copy of the history is `clean-branch`'s job (below).
 

@@ -5,6 +5,7 @@
 import datetime
 import json
 import os
+import posixpath
 import re
 import shutil
 import tempfile
@@ -51,14 +52,27 @@ def parse_pairs(items, what):
 
 
 def renamed(path, renames):
+    """Where a path lands, as filter-repo's `--path-rename` has it: each rename in turn, a plain prefix."""
     for old, new in renames:
-        if path == old.rstrip("/") or path.startswith(old if old.endswith("/") else old + "/"):
-            return new + path[len(old):]
+        if path.startswith(old):
+            path = new + path[len(old):]
     return path
 
 
-def in_paths(path, paths):
-    return any(path == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") for p in paths)
+def excluded(path, excludes):
+    """Whether an `--exclude` leaves the path out, as git's pathspec has it: `x/` a directory only, `x`
+    that file or directory."""
+    return any(path.startswith(x) if x.endswith("/") else (path == x or path.startswith(x + "/")) for x in excludes)
+
+
+def in_paths(path, paths, excludes=()):
+    return any(path == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") for p in paths) \
+        and not excluded(path, excludes)
+
+
+def pathspecs(paths, excludes):
+    """The pathspecs of these paths less the excluded ones, taken literally."""
+    return [*paths, *(f":(exclude,literal){x}" for x in excludes)]
 
 
 def load_splits(top):
@@ -75,28 +89,34 @@ def placeholders(top, files):
     return held
 
 
-def split_survey(src, branch, paths, renames, lab_files):
-    """Read-only facts about one branch's artifact history."""
+def split_survey(src, branch, paths, renames, lab_files, excludes=()):
+    """Read-only facts about one branch's artifact history: the commits `git log -- <paths>` shows (its
+    history simplification: a merge filter-repo keeps can be left out), the excluded paths left out."""
     tip = git(src, "rev-parse", f"refs/heads/{branch}")
-    commits = git(src, "rev-list", tip, "--", *paths).splitlines()
+    specs = pathspecs(paths, excludes)
+    commits = git(src, "rev-list", tip, "--", *specs).splitlines()
     files = []
-    for line in git(src, "ls-tree", "-r", "-l", tip, "--", *paths).splitlines():
-        meta, name = line.split("\t", 1)
+    for line in git(src, "ls-tree", "-r", "-l", "-z", tip, "--", *paths).split("\0"):  # ls-tree takes no exclude
+        if "\t" not in line:
+            continue
+        meta, name = line.split("\t", 1)  # -z: names as they are, not quoted
+        if not in_paths(name, paths, excludes):
+            continue
         size = meta.split()[3]
         files.append((name, int(size) if size.isdigit() else 0))
     blobs = {}
-    for line in git(src, "rev-list", "--objects", tip, "--", *paths).splitlines():
+    for line in git(src, "rev-list", "--objects", tip, "--", *specs).splitlines():
         sha, _, name = line.partition(" ")
-        if name and in_paths(name, paths):
+        if name and in_paths(name, paths, excludes):
             blobs[sha] = name
     sizes = run(GIT + ["cat-file", "--batch-check=%(objecttype) %(objectsize)"], src,
                 input="\n".join(blobs) + "\n").stdout.split("\n") if blobs else []
     blob_sizes = [int(s.split()[1]) for s in sizes if s.startswith("blob ")]
-    unpushed = git(src, "rev-list", "--count", tip, "--not", "--remotes", "--", *paths)
+    unpushed = git(src, "rev-list", "--count", tip, "--not", "--remotes", "--", *specs)
     dests = {renamed(n, renames) for n, _ in files}
     collisions = sorted(d for d in dests if d in lab_files)
     reserved = sorted(d for d in dests if any(d == r.rstrip("/") or d.startswith(r) for r in RESERVED))
-    dates = git(src, "log", "--format=%ad", "--date=short", tip, "--", *paths).splitlines() if commits else []
+    dates = git(src, "log", "--format=%ad", "--date=short", tip, "--", *specs).splitlines() if commits else []
     return {
         "branch": branch, "tip": tip, "commits": len(commits), "files": len(files),
         "tip_bytes": sum(s for _, s in files), "versions": len(blob_sizes),
@@ -121,6 +141,22 @@ if not commit.parents:
 """ % SPLIT_TRAILER
 
 
+# The first pass's filename callback: the excludes (as `excluded` has them), then the renames (as
+# `renamed`, which is filter-repo's `--path-rename`), on the code repo's own names: filter-repo renames
+# before it calls the callback, so with an exclude the callback does both.
+FILENAMES = """
+if filename is None:
+    return None
+for x in %s:
+    if (filename.startswith(x) if x.endswith(b"/") else (filename == x or filename.startswith(x + b"/"))):
+        return None
+for old, new in %s:
+    if filename.startswith(old):
+        filename = new + filename[len(old):]
+return filename
+"""
+
+
 def cmd_split(a):
     w = Lab.find()
     require_main(w)
@@ -132,7 +168,14 @@ def cmd_split(a):
     if not is_checkout(src):
         raise CudlError(f"{r.path} is not checked out")
     paths = [p.rstrip("/") + ("/" if p.endswith("/") else "") for p in a.path]
+    excludes = [posixpath.normpath(p) + ("/" if p.endswith("/") else "") for p in a.exclude or []]
+    outside = [x for x in excludes if not in_paths(x.rstrip("/"), paths)]
+    if outside:
+        raise CudlError(f"--exclude {', '.join(outside)}: not under the --path given")
     renames = parse_pairs(a.rename, "--rename")
+    odd = [f"{o}={n}" for o, n in renames if n and o.endswith("/") != n.endswith("/")]
+    if odd:
+        raise CudlError(f"--rename {', '.join(odd)}: both sides end in / (a directory) or neither (a file)")
     branches = parse_pairs([b if "=" in b else f"{b}=" for b in (a.branch or [r.branch])], "--branch")
     branches = [(cb, lb or (f"split/{r.name}/{cb}")) for cb, lb in branches]
     merge = a.merge or r.branch
@@ -153,7 +196,7 @@ def cmd_split(a):
     lab_files = set(git(w.top, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
     held = placeholders(w.top, lab_files)
     lab_files -= held
-    surveys = [split_survey(src, cb, paths, renames, lab_files) for cb, _ in branches]
+    surveys = [split_survey(src, cb, paths, renames, lab_files, excludes) for cb, _ in branches]
     for s, (cb, lb) in zip(surveys, branches):
         target = "lab main" if cb == merge and not a.no_merge else f"lab branch {lb}"
         print(f"{r.name} {cb} @ {short(s['tip'])} → {target}")
@@ -169,7 +212,11 @@ def cmd_split(a):
         raise CudlError("nothing imported: artifact paths\n  " + "\n  ".join(problems[:20]) +
                         "\nuse --rename to move them")
     if not any(s["commits"] for s in surveys):
-        raise CudlError(f"no commits touch {', '.join(paths)}")
+        raise CudlError(f"no commits touch {', '.join(paths)}" + (" once the excludes are left out" if excludes else ""))
+    empty = [cb for s, (cb, _) in zip(surveys, branches) if not s["commits"]]
+    if empty:
+        raise CudlError(f"nothing imported: {', '.join(empty)} has no commits that touch {', '.join(paths)}"
+                        + (" once the excludes are left out" if excludes else "") + ": leave it out of --branch")
     if a.dry_run:
         if dirty:
             print("the lab has uncommitted changes, which this report doesn't check for collisions: commit them "
@@ -189,7 +236,8 @@ def cmd_split(a):
         common = ["filter-repo", "--force", "--quiet", "--preserve-commit-hashes",
                   "--replace-refs", "delete-no-add"]
         pass1 = common + [x for p in paths for x in ("--path", p)]
-        pass1 += [x for old, new in renames for x in ("--path-rename", f"{old}:{new}")]
+        pass1 += ["--filename-callback", FILENAMES % (repr([x.encode() for x in excludes]),
+                                                      repr([(o.encode(), n.encode()) for o, n in renames]))]
         xgit(tmp, *pass1, "--commit-callback", PASS1)
         gitmodules = xgit(w.top, "show", "HEAD:.gitmodules")
         blob = run(GIT + ["hash-object", "-w", "--stdin"], tmp, input=gitmodules + "\n",
@@ -214,7 +262,7 @@ def cmd_split(a):
         "repo": r.name, "source": str(src), "url": git(w.top, "config", "-f", ".gitmodules",
                                                      f"submodule.{r.name}.url", check=False),
         "date": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-        "paths": paths, "renames": [f"{o}={n}" for o, n in renames],
+        "paths": paths, "excludes": excludes, "renames": [f"{o}={n}" for o, n in renames],
         "branches": {cb: {"tip": s["tip"], "lab_ref": lb, "lab_tip": head_sha_of(w.top, lb),
                           "commits": int(git(w.top, "rev-list", "--count", lb))}
                      for s, (cb, lb) in zip(surveys, branches)},
@@ -423,6 +471,15 @@ def cmd_import_sessions(a):
     projects = Path(a.claude_projects).expanduser() if a.claude_projects else claude_home / "projects"
     rollouts = Path(a.codex_sessions).expanduser() if a.codex_sessions else codex_home / "sessions"
     found = list(claude_sessions(projects, roots)) + list(codex_sessions(rollouts, roots))
+    # as given (a recorded path may be one a symlink now replaces) and resolved; each under a path given
+    excl = [p for r in a.exclude or [] for p in dict.fromkeys((os.path.abspath(os.path.expanduser(r)),
+                                                               str(Path(r).expanduser().resolve())))]
+    outside = [r for r in a.exclude or [] if not any(under(p, roots) for p in (os.path.abspath(os.path.expanduser(r)),
+                                                                              str(Path(r).expanduser().resolve())))]
+    if outside:
+        raise CudlError(f"--exclude {', '.join(outside)}: not under the paths given (give it whole: "
+                        f"{os.path.join(roots[0], outside[0])}?)")
+    found = [s for s in found if not (excl and under(str(s.get("source") or ""), excl))]
     # a log is named by the session's id and the day it started, and each value is one frontmatter
     # line: a transcript that holds anything else there isn't imported as it is
     bad = [s for s in found if not isinstance(s["session"], str) or not SESSION_ID_RE.match(s["session"])]

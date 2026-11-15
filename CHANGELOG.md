@@ -7,6 +7,15 @@ which one a lab runs; a build between releases says `X.Y.Z+dev`, after the relea
 
 From the labs' feedback since 0.2.0.
 
+### New
+
+- **`--exclude` for `split` and `import-sessions`**: leave out another line of work sharing the repo
+  (its notes directory, its worktree's sessions). A split branch with nothing left once excluded is
+  named rather than imported empty.
+- **The cudl skill's migration steps** list what `split` can't carry (ignored and untracked files, the
+  repo's local agent files, scratchpad scripts), say to keep an old handoff that is a log in `notes/`,
+  and give the steps to rename a code repo (the user's).
+
 ### Changed
 
 - **`open` starts the session in a tmux session of its own,** `<lab>-<feature>`, detached, and says

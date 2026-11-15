@@ -22,7 +22,8 @@ the memory, journal and handoffs.
 
 - **Artifacts never go in `code/*`.** If a file wouldn't belong in an upstream PR, it belongs here.
 - **Never push, and never rewrite an integration branch or commits that are on a remote.**
-  `finish`, `push` and `upgrade` are the user's to run; suggest them.
+  `finish`, `push` and `upgrade` are the user's to run; suggest them. So is renaming a code repo
+  (the steps are in the cudl skill).
 - **Write findings and decisions down when they're settled** (`notes/`, `journal.md`), and use the
   `wrap` skill before a session ends.
 
