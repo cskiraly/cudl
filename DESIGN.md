@@ -476,6 +476,27 @@ building changed most of the details below.
   resolved up front (a parent moving meanwhile doesn't change what's recorded as taken). The lab
   merge and commit run under the lab lock. A rerun after a stopped rebase used to hit
   "unrecorded code commits"; now it records them.
+- **Merges rehearsed** (segmentation-lab, 10-25: some features sit on an older base on purpose, and a
+  conflict stopped their syncs partway, so the labs' syncs were put off). After those checks, `git
+  merge-tree` rehearses each code repo's merge in the order sync makes them (not the repos `--rebase`
+  rebases: their rebase is rehearsed already). A code merge that would conflict after another went
+  through (or after a rebase) refuses before anything moves, naming the files and the way on (merge
+  that one by hand, or `--lab-only`). The first merge to conflict with nothing merged before it stops
+  in place, as always, and so does the lab merge, the last, with its pins and index resolved: `cudl
+  commit` concludes it (an up-front refusal there sent the user to a hand merge, which is worse: the
+  code review). The lab merge is rehearsed for one thing git would refuse to start: an untracked, not
+  ignored file where it adds a path (a stray under `code/` where main adds a repo; the clean check lets
+  strays through); a tracked directory the merge replaces isn't one. Nothing moves before a refusal: no
+  ref, config, index or working file (objects are written: the signing probe's, merge-tree's). A
+  rehearsal git can't run stops the sync. `branch.<name>.mergeOptions` (`-X ours`) applies to the real
+  merge, not the rehearsal.
+- **`sync --lab-only`** takes the lab side alone: the live parent's lab, else main's, with the checkouts
+  of repos the feature doesn't own following as in any sync. The code branches it owns aren't merged,
+  and nothing about them is checked or recorded (their cleanness and signing, a rewritten parent's
+  classification, rebase metadata, the re-pointing after a finished parent): all of that waits for a
+  full sync, which reads the same state then; its closing line names each base it didn't merge (where
+  a gone parent went). An abandoned parent still needs `--reparent` first; `--rebase` and `--reparent`
+  are refused with it. `upgrade` suggests it for the features made earlier, a stack bottom first.
 - **`cudl take`** in a child keeps the parent boundary: the lab's pin (a parent commit), not the
   current HEAD, which may hold commits made on the detached pin; and a repo whose pin holds a
   finished parent's pre-rewrite commits stays stacked, so `sync --rebase` sorts it out.

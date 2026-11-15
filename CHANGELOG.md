@@ -7,6 +7,12 @@ which one a lab runs; a build between releases says `X.Y.Z+dev`, after the relea
 
 From the labs' feedback since 0.2.0.
 
+### New
+
+- **`cudl sync --lab-only`** takes main's lab changes (an upgrade) into a feature without merging the
+  code branches it owns: some features sit on an older base on purpose, and the merge of their code
+  can conflict. `cudl upgrade` now suggests it for the features made before.
+
 ### Changed
 
 - **`open` starts the session in a tmux session of its own,** `<lab>-<feature>`, detached, and says
@@ -23,6 +29,9 @@ From the labs' feedback since 0.2.0.
   reason, instead of failing at its commit with "nothing added to commit". And with commit signing on,
   sync checks that signing works before it writes anything: a dead agent socket stopped it partway,
   reported as a merge conflict.
+- `sync` rehearses its code merges before it writes anything: one that would conflict after another
+  went through, or an untracked file where the lab merge adds one, refuses up front and names the
+  files, instead of leaving the sync half done.
 - `split --dry-run` reports while the lab has uncommitted changes (a running session's new log), and
   `split` takes `--trailer` for its two lab commits.
 - `feedback`: an entry whose commit fails is taken out again, so the rerun records it once, not twice;
