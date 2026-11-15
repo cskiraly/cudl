@@ -25,6 +25,14 @@ From the labs' feedback since 0.2.0.
   reported as a merge conflict.
 - `split --dry-run` reports while the lab has uncommitted changes (a running session's new log), and
   `split` takes `--trailer` for its two lab commits.
+- `commit` took other sessions' work under its own name (four labs' feedback):
+  - a memory file another running session wrote with a shell command (`cat > memory/x.md`), or
+    through a subagent or a Codex it started: these count as that session's, as its file tools did;
+  - `memory/MEMORY.md` with another session's line for a file it left: the index now waits with the
+    file it links, so the committed index never points at a missing file;
+  - every untracked session log in the worktree, a running session's too: a session's whole commit
+    takes its own logs and its subagents', and leaves the others' for their sessions.
+  The memory commit on main names the session that made it.
 - `feedback`: an entry whose commit fails is taken out again, so the rerun records it once, not twice;
   it is written under the lab's lock, so another session's commit can't take it in first.
 

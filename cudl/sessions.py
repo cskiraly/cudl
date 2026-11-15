@@ -603,18 +603,52 @@ def had_exchange(transcript, agent):
 # relative to the session's working directory unless absolute.
 WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 PATCH_FILE_RE = re.compile(r"\*\*\* (?:(?:Add|Update|Delete) File|Move to): ([^\n\\\"]+)")
+# Shell commands: Claude Code's Bash tool, and Codex's shell calls (its `exec` tool runs a script that
+# calls exec_command; older ones were exec_command or shell themselves).
+CODEX_SHELL = ("exec", "exec_command", "shell", "local_shell")
+
+
+def shell_writes(text, under):
+    """The files directly in directory `under` that a shell command's text writes or removes, by what
+    it says, not what it mentions: the target of a redirect (`>`, `>>`, `2>`, `&>`), an operand of
+    `tee`, `sed -i`, `perl -i` or `rm`, the last operand of `cp`, `mv` or `install`, the literal path of
+    Python's `open(…, 'w'|'a'|'x')` or `….write_text(`/`write_bytes(`. A path counts spelled absolute
+    or as `<dir>/<name>` from the lab's top (`./` before it allowed), not under another directory (a
+    feature's copy). A heuristic: a path computed (`cd <dir> && cat > x`, a variable) isn't seen.
+    Returns absolute paths."""
+    under = Path(under)
+    name = r"([^\s'\"`;|&<>()\\]+)"
+    path = (rf"(?:{re.escape(str(under))}/|(?<![^\s'\"=>(|;&])(?:\./)?{re.escape(under.name)}/){name}")
+    end = r"(?=$|[\s'\"`;|&)\\])"
+    ops = r"[^;|&\n]*?"  # the rest of one simple command
+    forms = [
+        rf"(?<![=\-])>{{1,2}}\|?\s*['\"]?{path}{end}",
+        rf"\btee\s{ops}(?<=[\s'\"]){path}{end}",
+        rf"\b(?:sed|perl)\s{ops}\s-[a-zA-Z]*i\S*\s{ops}(?<=[\s'\"]){path}{end}",
+        rf"\brm\s{ops}(?<=[\s'\"]){path}{end}",
+        rf"\b(?:cp|mv|install)\s{ops}\s['\"]?{path}['\"]?\s*(?=$|[;|&)\n\\])",
+        rf"\bopen\(\s*['\"]{path}['\"]\s*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax]",
+        rf"['\"]{path}['\"]\s*\)\s*\.write_(?:text|bytes)\(",
+    ]
+    out = set()
+    for f in forms:
+        for m in re.finditer(f, text):
+            if m.group(1).endswith(".md") or "/" not in m.group(1):
+                out.add(str(under / m.group(1)))
+    return out
 
 
 def files_written(transcript, under):
-    """The files directly in directory `under` that a transcript shows its session writing, by a file
-    tool or a patch (a mention elsewhere, a read, doesn't count), relative to under's parent; none if
-    the transcript can't be read."""
-    out, needle, cwd = set(), str(under).encode(), None
+    """The files directly in directory `under` that a transcript shows its session writing: by a file
+    tool, a patch, or a shell command that writes it (shell_writes; a mention elsewhere, a read,
+    doesn't count), relative to under's parent; none if the transcript can't be read."""
+    out, cwd = set(), None
+    needles = (str(under).encode(), f"{Path(under).name}/".encode(), b"apply_patch", b'"cwd"')
     try:
         with open(transcript, "rb") as f:
             for line in f:
                 # what can name a file there: its path, a patch, or a Codex record of the working directory
-                if needle not in line and b"apply_patch" not in line and b'"cwd"' not in line:
+                if not any(n in line for n in needles):
                     continue
                 try:
                     r = json.loads(line)
@@ -630,12 +664,17 @@ def files_written(transcript, under):
                     if pl.get("name") == "apply_patch" or "apply_patch" in text:
                         out.update(os.path.join(cwd, p.rstrip()) if cwd and not p.startswith("/") else p.rstrip()
                                    for p in PATCH_FILE_RE.findall(text))
+                    if pl.get("name") in CODEX_SHELL:
+                        out.update(shell_writes(text, under))
                 msg = r.get("message")
                 content = msg.get("content") if isinstance(msg, dict) else None
                 for c in content if isinstance(content, list) else []:
-                    if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") in WRITE_TOOLS \
-                            and isinstance(c.get("input"), dict):
+                    if not (isinstance(c, dict) and c.get("type") == "tool_use" and isinstance(c.get("input"), dict)):
+                        continue
+                    if c.get("name") in WRITE_TOOLS:
                         out.add(str(c["input"].get("file_path") or c["input"].get("notebook_path") or ""))
+                    elif c.get("name") == "Bash":
+                        out.update(shell_writes(str(c["input"].get("command") or ""), under))
     except (OSError, TypeError, UnicodeDecodeError):
         return set()
     under = Path(under)
@@ -643,47 +682,121 @@ def files_written(transcript, under):
             if Path(p).parent == under}
 
 
+def session_writes(w, sid, under, changed):
+    """The changed files in `under` that session sid wrote: by its transcript, its Claude Code subagents'
+    (`<transcript>/subagents/`, which its own doesn't show), and the transcripts of the sessions it
+    started that have logs of their own (`parent:` sid, and theirs: a Codex it ran, a `claude -p`)."""
+    def transcripts(s):
+        home = session_home(w, s)[1]
+        fm = readable_frontmatter(home) if home else {}
+        t = find_transcript(s, fm.get("agent") or "claude", fm.get("transcript"))
+        if not t:
+            return []
+        try:
+            subs = sorted(Path(t).with_suffix("").glob("subagents/*.jsonl"))
+        except OSError:
+            subs = []
+        return [t, *map(str, subs)]
+
+    kids = {readable_frontmatter(p).get("session") for ps in lab_descendants(w, sid).values() for p in ps}
+    found = set()
+    for s in [sid, *sorted(k for k in kids if k and k != sid)]:
+        for t in transcripts(s):
+            found |= files_written(t, under) & set(changed)
+    return found
+
+
 def memory_of_others(w, sid, changed):
-    """{path: session} of these changed files of main's memory/ that another session still running wrote,
-    by its transcript, and session sid didn't: that session's own commit or end takes them. A write no
-    transcript shows (by a shell command, say) is anybody's; a subagent's, its parent's to say. With no
-    session (sid None: yours, from a shell), none: what a session that crashed wrote would wait for good."""
+    """{path: session} of these changed files of main's memory/ that another session still running wrote
+    (session_writes: with its subagents and the sessions it started), and session sid didn't: that
+    session's own commit or end takes them. A write no transcript shows (by a computed path, say) is
+    anybody's. With no session (sid None: yours, from a shell), none: what a session that crashed wrote
+    would wait for good."""
     mem, theirs = w.main / "memory", {}
     if not changed or not sid:
         return theirs
     running = dict.fromkeys(s for top in lab_tops(w) for s in open_sessions(Lab(top), but=(sid,)))
-
-    def written(s):
-        home = session_home(w, s)[1]
-        fm = readable_frontmatter(home) if home else {}
-        t = None if fm.get("parent") else find_transcript(s, fm.get("agent") or "claude", fm.get("transcript"))
-        return files_written(t, mem) & set(changed) if t else set()
-
     for s in running:
-        for p in written(s):
+        home = session_home(w, s)[1]
+        if home and readable_frontmatter(home).get("parent"):
+            continue  # a started session's writes are its parent's (session_writes), whose commit or end takes them
+        for p in session_writes(w, s, mem, changed):
             theirs.setdefault(p, s)
-    mine = written(sid) if theirs and sid else set()
+    mine = session_writes(w, sid, mem, changed) if theirs else set()
     return {p: s for p, s in theirs.items() if p not in mine}
 
 
-def say_left(theirs, out=sys.stdout):
-    for p, s in sorted(theirs.items()):
-        print(f"memory: left {p} for session {s[:8]}, which wrote it and is still running (its own commit or end "
-              f"takes it; if that session is gone, yours does: `cudl commit --lab {p}`)", file=out)
+INDEX_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+
+
+def index_links(text):
+    """The memory files an index's lines link (`[…](name.md)`, `(./name.md)`), by name."""
+    return {Path(m).name for line in text.splitlines() for m in INDEX_LINK_RE.findall(line)
+            if not m.startswith(("http:", "https:", "/"))}
+
+
+def index_holds(top, take, left):
+    """{path: (session, names)} of memory paths a commit of `take` must leave besides `left` (path:
+    session): memory/MEMORY.md when a line HEAD's index doesn't have links a file the commit won't
+    hold (neither in HEAD nor added by it), with the deletions of files HEAD's index links: the
+    committed index never points at a file its commit lacks."""
+    index = "memory/MEMORY.md"
+    if index not in take or index in left:
+        return {}
+    try:
+        now = (Path(top) / index).read_text()
+    except (OSError, UnicodeDecodeError):
+        return {}
+    head = git(top, "show", f"HEAD:{index}", check=False)
+    old = set(head.splitlines())
+    rest = {p for p in take if p not in left}
+    missing = sorted(n for n in index_links("\n".join(l for l in now.splitlines() if l not in old))
+                     if not ((f"memory/{n}" in rest and (Path(top) / "memory" / n).exists())
+                             or git_ok(top, "cat-file", "-e", f"HEAD:memory/{n}")))
+    if not missing:
+        return {}
+    who = next((left[f"memory/{n}"] for n in missing if f"memory/{n}" in left), None)
+    out = {index: (who, missing)}
+    for n in index_links(head):
+        p = f"memory/{n}"
+        if p in rest and not (Path(top) / p).exists():
+            out[p] = (who, [index[len("memory/"):]])
+    return out
+
+
+def memory_left(w, sid, take):
+    """{path: why} of the memory paths among `take` that a commit by session sid leaves: another running
+    session's (memory_of_others), and the index with what it needs (index_holds)."""
+    paths = [p for p in take if p.startswith("memory/")]
+    theirs = memory_of_others(w, sid, paths)
+    left = {p: f"for session {s[:8]}, which wrote it and is still running (its own commit or end takes it; if "
+               f"that session is gone, yours does: `cudl commit --lab {p}`)" for p, s in theirs.items()}
+    for p, (s, names) in index_holds(w.main, paths, theirs).items():
+        what = (f"it links {', '.join(names)}, which this commit doesn't hold" if p.endswith("MEMORY.md") else
+                "the index it is linked from waits")
+        left[p] = (f"for session {s[:8]}: " if s else ": ") + what + " (the commit that takes that file takes it)"
+    return left
+
+
+def say_left(left, out=sys.stdout):
+    for p, why in sorted(left.items()):
+        print(f"memory: left {p} {why}" if why.startswith("for ") else f"memory: left {p}{why}", file=out)
 
 
 def commit_memory(w, msg=None, sid=None):
     """From a feature, commit the shared memory directory on main (not while main is busy), but what
-    another running session wrote (memory_of_others, judged under the lock on what is committed)."""
+    another running session wrote, and an index linking what the commit won't hold (memory_left,
+    judged under the lock on what is committed)."""
     if not (w.main / "memory").is_dir():
         return False
     sid, left = sid or current_session(w), {}
 
     def theirs(take):
-        left.update(memory_of_others(w, sid, take))
+        left.update(memory_left(w, sid, take))
         return left
 
-    done = commit_session_dirs(w, w.main, ["memory"], msg or f"memory: from {w.label}", leave=theirs)
+    default = f"memory: from {w.label}" + (f" (committed by session {sid[:8]})" if sid else "")
+    done = commit_session_dirs(w, w.main, ["memory"], msg or default, leave=theirs)
     say_left(left)
     return bool(done)
 
@@ -872,7 +985,7 @@ def close_log(w, sf, sid, kids=(), transcript=None):
         take, split, states = select_paths(w.top, paths)
         if split:
             print(f"cudl: left alone, staged and then changed again: {', '.join(split[:5])}", file=sys.stderr)
-        theirs = memory_of_others(w, sid, [p for p in take if p.startswith("memory/")]) if w.top == w.main else {}
+        theirs = memory_left(w, sid, take) if w.top == w.main else {}
         say_left(theirs, sys.stderr)
         take = [p for p in take if p not in theirs]
         pins = [r for r in record if r.path in take]

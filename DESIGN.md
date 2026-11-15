@@ -404,6 +404,35 @@ destructive, clean worktrees before removal, and a main lab with no pending chan
     the lab lock on exactly what is committed, and a whole commit in main unstages what it leaves. A
     commit without a session, the user's from a shell, takes everything: a session that crashed never
     ends, and what it wrote would wait for good.
+  - **Whose work `commit` takes, again** (four labs' feedback, October and November). Three ways the
+    rule above still took another session's work, and one it never covered:
+    - A shell command's write counts (eip-8077-lab: `cat > …/memory/x.md <<'EOF'` in a running
+      session, committed by another as `memory: from <feature>`). What counts is what the command
+      writes, not what it mentions: the target of a redirect (`>`, `>>`, `2>`, `&>`), an operand of
+      `tee`, `sed -i`, `perl -i` or `rm`, the last operand of `cp`, `mv` or `install`, the literal path
+      of Python's `open(…, 'w'|'a'|'x')` or before `.write_text(`. A read (`cat`, `git diff`, a copy
+      of it elsewhere, a redirect into another file) counts for nobody, so the committer looking at a
+      peer's file doesn't make it its own. The path is main's memory directory spelled out, or
+      `memory/<name>` from the lab's top; Codex's shell calls are its `exec` scripts (and the older
+      `exec_command`, `shell`).
+    - A session's writes include its Claude Code subagents' (`<transcript>/subagents/*.jsonl`, which
+      its own transcript doesn't show) and those of the sessions it started with logs of their own (a
+      Codex it ran: `parent:`), on both sides.
+    - `memory/MEMORY.md` goes in only when every file its new lines link is in HEAD or added by the
+      same commit (stark-mempool-lab: the index went in with another session's line, the file it
+      linked was left). Otherwise it waits, with the deletions of files HEAD's index links: the
+      committed index never points at a file its commit lacks. A line the committer added for its own
+      file waits with it meanwhile.
+    - Session logs (segmentation-lab: a wrap took 21 other sessions' logs, a running one's among
+      them). A session's whole `cudl commit` takes its own logs and its descendants' (`parent:`),
+      and leaves every other session's changed log, staged ones unstaged, saying whose; the index it
+      commits lists exactly the logs the commit holds, a withheld log as HEAD has it. No liveness is
+      needed: sync and finish take the logs of sessions that ended (and linked logs of sessions working
+      from elsewhere, which a removal would strand), and a commit without a session takes all. During
+      a lab merge only untracked logs are left: a log the merge brings is staged, never untracked.
+    - The memory commit says `memory: from <feature> (committed by session <id8>)`: the committer,
+      since what it holds can still be anybody's (an ended session's leftovers, a write no transcript
+      shows).
   - **`new` checks signing first** (a dangling commit of the empty tree, as `split` does): its start
     commit comes after the worktrees and branches. The probe gives up after 30 s
     (`CUDL_SIGNING_PROBE_TIMEOUT`), signer and all: a forwarded SSH agent whose connection went away
@@ -1178,9 +1207,12 @@ Open:
   one under a copy is refused (`--rebase-merges`, or a script, keeps merges and their copies); a key
   two commits share matches nothing; a feature that already merged the new copies holds both,
   unnoticed; the old lab tip is kept only in the reflog (every tree is the same, so no pin is lost).
-- Memory another running session wrote ("A helper, not a gatekeeper"): a write no transcript shows
-  (a shell command's) is anybody's, as before; a file two sessions wrote (`MEMORY.md`, typically) goes
-  with whichever commits first; a session that crashed, never ended, keeps the files it wrote out of
+- Memory another running session wrote ("A helper, not a gatekeeper", "Whose work `commit` takes,
+  again"): a write no transcript shows is anybody's, as before, and a shell command's write is read
+  from its text, so a computed path (`cd memory && cat > x.md`, a variable, `Path(dir) / name`)
+  isn't seen; a file two sessions wrote (other than `MEMORY.md`, which follows the files it links) goes
+  with whichever commits first, and a session that once wrote a file counts as its writer for the rest
+  of its life; a session that crashed, never ended, keeps the files it wrote out of
   the other sessions' commits until the user's own commit takes them; reading the running sessions'
   transcripts costs time on long ones (a third of a second on 240 MB), and is done only when memory
   changed.
