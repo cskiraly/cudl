@@ -2401,17 +2401,21 @@ def mirror_kept_logs(w, sid, closed):
         lab = Lab(top)
         if not lab.feature or not feature_finished(w, lab.feature):
             continue
+        if busy(lab.top):
+            continue  # its end committed nothing there: a log mid-merge isn't one to copy
         for f in logs:
-            if f.is_file() and readable_frontmatter(f).get("feature") == lab.label:
+            if f.is_file() and readable_frontmatter(f).get("feature") == lab.label \
+                    and not changed_paths(lab.top, str(f.relative_to(lab.top))):  # copied once committed there
                 todo.append((lab, f))
     if not todo:
         return
+    notes = []
     with lab_lock(w):
         if busy(w.main):
             print(f"cudl: the main lab has {busy(w.main)} in progress; main's copies of the logs in "
                   f"{', '.join(sorted({lab.label for lab, _ in todo}))} are not updated", file=sys.stderr)
             return
-        take = []
+        take, copied = [], set()
         for lab, f in todo:
             rel = str(f.relative_to(lab.top))
             copy = w.main / rel
@@ -2423,19 +2427,27 @@ def mirror_kept_logs(w, sid, closed):
             versions = {x for line in history.splitlines() for x in line.split()[2:4]}
             if changed_paths(w.main, rel) or committed not in versions:
                 if copy.read_text() != f.read_text():
-                    print(f"cudl: main's copy of {rel} was changed since {lab.feature} was finished with --keep: "
-                          f"left as it is; the kept worktree's is newer (compare them: diff {copy} {f})",
-                          file=sys.stderr)
+                    notes.append(f"main's copy of {rel} was changed since {lab.feature} was finished with --keep, "
+                                 f"so the session's end left it as it is; the kept worktree's is newer (compare: "
+                                 f"diff {copy} {f})")
                 continue
             if copy.read_text() != f.read_text():
                 copy.write_text(f.read_text())
                 take.append(rel)
+                copied.add(lab.label)
         if take:
             states = select_paths(w.main, take)[2]
-            old = pinned_head(w.main)
-            if commit_with_index(w.main, take, states, f"journal: session {sid[:8]} (its logs in kept "
-                                 f"{', '.join(sorted({lab.label for lab, _ in todo}))})"):
-                keep_since(w, old)
+            try:
+                commit_with_index(w.main, take, states, f"journal: session {sid[:8]} (its logs in kept "
+                                  f"{', '.join(sorted(copied))})")
+            except CudlError as e:
+                # put main's copies back as committed: the next end copies them again
+                run(GIT + ["--literal-pathspecs", "checkout", "-q", "HEAD", "--", *take], w.main, check=False)
+                run(GIT + ["--literal-pathspecs", "checkout", "-q", "HEAD", "--", INDEX], w.main, check=False)
+                print(f"cudl: main's copies of {', '.join(take)} not updated ({one_line(str(e), 200)}); the next "
+                      f"session end tries again", file=sys.stderr)
+    for n in notes:  # seen at the next session start: nobody reads an end's output
+        add_notice(w, n)
 
 
 def pins_to_record(w):
@@ -3029,9 +3041,39 @@ def resolve_generated(top, conflicts, repos, gitlinks=True):
             git(top, "add", c)
         elif c == "journal.md" and union_resolve(top, c):
             print("lab: journal.md: both sides' entries kept (a union merge); check where they meet")
+        elif (got := log_side(top, git(top, "ls-files", "-u", "-z", "--", c).split("\0"), c, "HEAD", "MERGE_HEAD")):
+            git(top, "update-index", "--cacheinfo", f"{got[0]},{got[1]},{c}")
+            git(top, "checkout", "--", c)
         else:
             remaining.append(c)
     return remaining
+
+
+def log_side(top, entries, path, ours, theirs):
+    """(mode, blob) of the newer side of a conflicted session log, from its index entries (`mode sha
+    stage<TAB>path`): the side whose history (`ours` or `theirs`, refs) had the other side's version. A log
+    copied from one branch to the other (`finish --keep`'s copy in main) and committed again where it
+    came from conflicts only that way. None for anything else."""
+    if not (path.startswith("journal/sessions/") and path.endswith(".md")):
+        return None
+    stages = {}
+    for entry in entries:
+        meta, _, p = entry.partition("\t")
+        if p == path and len(meta.split()) == 3:
+            mode, sha, n = meta.split()
+            stages[n] = mode, sha
+
+    def had(ref, blob):
+        out = git(top, "log", "--raw", "--no-abbrev", "--no-renames", "--format=", ref, "--", path, check=False)
+        return blob in {x for line in out.splitlines() for x in line.split()[2:4]}
+
+    if not {"2", "3"} <= set(stages):
+        return None
+    if had(ours, stages["3"][1]):
+        return stages["2"]
+    if had(theirs, stages["2"][1]):
+        return stages["3"]
+    return None
 
 
 def union_blob(top, entries, path):
@@ -3644,6 +3686,10 @@ def cmd_finish(a):
             finish_state_file(main).unlink(missing_ok=True)  # nothing, or a plan-less leftover
         if a.stack:
             if a.keep and not (a.feature or a.abandon):
+                if st:
+                    refuse_pending(main)
+                if not (main.main / "wt" / a.stack).is_dir():
+                    raise CudlError(f"no feature {a.stack}")
                 raise CudlError(stack_keep_advice(main, a.stack))
             if a.feature or a.abandon or a.keep:
                 raise CudlError("--stack takes the top feature alone (no other feature, --abandon or --keep)")
@@ -3679,15 +3725,17 @@ def cmd_finish(a):
 def stack_keep_advice(main, top):
     """What to run instead of `finish --stack <top> --keep`: a stack finish removes each level as it goes."""
     chain = stack_chain(main, top) if feature_live(main, top) else [top]
+    # a bottom whose own parent is finished (kept, say) syncs before it can finish
+    first = [f"`cudl sync -f {chain[0]}`"] if parent_state(main, chain[0]) not in (None, "live") else []
+    bottom = ", ".join(first + [f"`cudl finish {chain[0]} --keep`"])
     if len(chain) < 2:
-        return f"--stack takes no --keep; to keep {top}'s worktree: `cudl finish {top} --keep`"
-    steps = [f"`cudl finish {chain[0]} --keep`"]
+        return f"--stack takes no --keep; to keep {top}'s worktree: {bottom}"
+    steps = [bottom]
     for f in chain[1:]:
         steps += [f"`cudl sync -f {f}`", f"`cudl finish {f}" + (" --keep`" if f != top else "`")]
     return (f"--stack takes no --keep: a stack finish removes each level as it goes. To keep {chain[0]}'s "
-            f"worktree: `cudl finish {chain[0]} --keep`, then `cudl finish --stack {top}` (it syncs each level "
-            f"first). To keep others too, one level at a time, bottom first: {', '.join(steps)} (--keep on "
-            f"each you want kept)")
+            f"worktree: {bottom}, then `cudl finish --stack {top}` (it syncs each level first). To keep "
+            f"others too, one level at a time, bottom first: {', '.join(steps)} (--keep on each you want kept)")
 
 
 def with_trailers(command):
@@ -3981,6 +4029,10 @@ def merge_finish(main, cur):
         union = union_blob(m, out[1:], "journal.md")
         if union and run(GIT + ["rev-parse", "-q", "--verify", ":journal.md"], m, check=False).stdout.strip() == union[1]:
             allowed.add("journal.md")
+        for path in {e.partition("\t")[2] for e in out[1:]}:  # a session log resolved to its newer side
+            side = log_side(m, out[1:], path, "HEAD", tip)
+            if side and run(GIT + ["rev-parse", "-q", "--verify", f":{path}"], m, check=False).stdout.strip() == side[1]:
+                allowed.add(path)
         unexpected = sorted(set(git(m, "diff-index", "--cached", "--name-only", expected[0]).splitlines()) - allowed) \
             if expected else ["(the merge can't be recomputed)"]
         if unexpected:

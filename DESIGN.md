@@ -442,8 +442,12 @@ destructive, clean worktrees before removal, and a main lab with no pending chan
       goes on writing it (its context names that copy). Its end closes the worktree's copy, as before,
       and gives main's copy the same text (its subagents' logs too), committed in main, while main's
       committed copy is a version the kept branch had (the finish's, or an earlier copy's) and has no
-      uncommitted change; otherwise main's stays, with a note. Closed once and copied as is: a later
-      finish of the kept feature merges identical text.
+      uncommitted change, and the log is committed in a kept worktree with no merge in progress;
+      otherwise main's stays (with a notice when it was edited there). Closed once and copied as is: a
+      later finish of the kept feature merges identical text. When the two copies differ again (the
+      session resumed there and committed its log), a sync or finish takes the newer side of a
+      conflicted session log: the side whose history had the other's version (`log_side`); a log
+      edited in both places still conflicts. A copy whose commit fails is put back, for the next end.
     - `finish --stack` takes no `--keep`; the refusal says what works: `finish <bottom> --keep`, then
       `finish --stack <top>`, which syncs each level first (a level above a finished one can't finish
       before it syncs).

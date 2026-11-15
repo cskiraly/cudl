@@ -12,13 +12,13 @@ import time
 from pathlib import Path
 
 from cudl.core import (
-    CudlError, HANDOFF_LIMIT, MARKER, MEMORY_INDEX_LIMIT, RECENT_SESSIONS, busy, changed_paths, common_dir,
+    CudlError, GIT, HANDOFF_LIMIT, MARKER, MEMORY_INDEX_LIMIT, RECENT_SESSIONS, busy, changed_paths, common_dir,
     conflicted, git, git_ok, head_branch, head_sha, is_checkout, lab_changes, lab_lock, one_line,
-    pinned, pinned_head, short, status_entries,
+    pinned, pinned_head, run, short, status_entries,
 )
 from cudl.lab import Lab, keep_since, lab_tops, read_marker, repo_line
 from cudl.journal import (
-    build_index, commit_session_dirs, commit_with_index, create_log, drop_frontmatter,
+    INDEX, build_index, commit_session_dirs, commit_with_index, create_log, drop_frontmatter,
     parse_frontmatter, read_frontmatter, readable_frontmatter, select_paths, session_file, sessions_dir,
     update_frontmatter,
 )
@@ -930,17 +930,21 @@ def mirror_kept_logs(w, sid, closed):
         lab = Lab(top)
         if not lab.feature or not feature_finished(w, lab.feature):
             continue
+        if busy(lab.top):
+            continue  # its end committed nothing there: a log mid-merge isn't one to copy
         for f in logs:
-            if f.is_file() and readable_frontmatter(f).get("feature") == lab.label:
+            if f.is_file() and readable_frontmatter(f).get("feature") == lab.label \
+                    and not changed_paths(lab.top, str(f.relative_to(lab.top))):  # copied once committed there
                 todo.append((lab, f))
     if not todo:
         return
+    notes = []
     with lab_lock(w):
         if busy(w.main):
             print(f"cudl: the main lab has {busy(w.main)} in progress; main's copies of the logs in "
                   f"{', '.join(sorted({lab.label for lab, _ in todo}))} are not updated", file=sys.stderr)
             return
-        take = []
+        take, copied = [], set()
         for lab, f in todo:
             rel = str(f.relative_to(lab.top))
             copy = w.main / rel
@@ -952,19 +956,27 @@ def mirror_kept_logs(w, sid, closed):
             versions = {x for line in history.splitlines() for x in line.split()[2:4]}
             if changed_paths(w.main, rel) or committed not in versions:
                 if copy.read_text() != f.read_text():
-                    print(f"cudl: main's copy of {rel} was changed since {lab.feature} was finished with --keep: "
-                          f"left as it is; the kept worktree's is newer (compare them: diff {copy} {f})",
-                          file=sys.stderr)
+                    notes.append(f"main's copy of {rel} was changed since {lab.feature} was finished with --keep, "
+                                 f"so the session's end left it as it is; the kept worktree's is newer (compare: "
+                                 f"diff {copy} {f})")
                 continue
             if copy.read_text() != f.read_text():
                 copy.write_text(f.read_text())
                 take.append(rel)
+                copied.add(lab.label)
         if take:
             states = select_paths(w.main, take)[2]
-            old = pinned_head(w.main)
-            if commit_with_index(w.main, take, states, f"journal: session {sid[:8]} (its logs in kept "
-                                 f"{', '.join(sorted({lab.label for lab, _ in todo}))})"):
-                keep_since(w, old)
+            try:
+                commit_with_index(w.main, take, states, f"journal: session {sid[:8]} (its logs in kept "
+                                  f"{', '.join(sorted(copied))})")
+            except CudlError as e:
+                # put main's copies back as committed: the next end copies them again
+                run(GIT + ["--literal-pathspecs", "checkout", "-q", "HEAD", "--", *take], w.main, check=False)
+                run(GIT + ["--literal-pathspecs", "checkout", "-q", "HEAD", "--", INDEX], w.main, check=False)
+                print(f"cudl: main's copies of {', '.join(take)} not updated ({one_line(str(e), 200)}); the next "
+                      f"session end tries again", file=sys.stderr)
+    for n in notes:  # seen at the next session start: nobody reads an end's output
+        add_notice(w, n)
 
 
 def pins_to_record(w):

@@ -643,6 +643,29 @@ class TestFinish(CudlTest):
         self.assertEqual(self.head(a), tip)
         self.assertTrue(self.clean(self.w))
 
+    def test_a_lab_conflict_on_a_pin_the_feature_doesn_t_hold_still_stops(self):
+        """The same conflict where the feature's side doesn't hold main's pin (main re-pinned another side
+        commit by hand): the finish stops, as before (Fable's code review)."""
+        a = self.w / "code/alpha"
+        sides = []
+        for name in ("side", "side2"):
+            self.git(a, "checkout", "-q", "-b", name, "dev")
+            (a / name).write_text("s\n")
+            self.git(a, "add", name)
+            self.git(a, "commit", "-q", "-m", name)
+            sides.append(self.head(a))
+        self.git(a, "checkout", "-q", "dev")
+        self.git(self.w, "update-index", "--cacheinfo", f"160000,{sides[0]},code/alpha")
+        self.git(self.w, "commit", "-q", "-m", "the lab pins a side commit")
+        self.cudl("new", "f2", "-r", "alpha")
+        f = self.w / "wt/f2"
+        self.work(f, "alpha", "f", "f\n", "f2's work")
+        self.git(self.w, "update-index", "--cacheinfo", f"160000,{sides[1]},code/alpha")
+        self.git(self.w, "commit", "-q", "-m", "main re-pins another side commit")
+        p = self.cudl("finish", "f2", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.pin(self.w, "code/alpha"), sides[1])
+
     def set_goal(self, log, goal):
         log.write_text("".join(f"goal: {goal}\n" if l.startswith("goal:") else l
                                for l in log.read_text().splitlines(keepends=True)))
@@ -677,14 +700,68 @@ class TestFinish(CudlTest):
         self.session("session-end", s, g)
         self.assertIn("goal: a second goal", self.git(self.w, "show", f"HEAD:{rel}"))
         self.assertEqual((self.w / rel).read_text(), log.read_text())
+        # resumed, its log committed in the kept worktree while it runs: a sync of the kept feature, and
+        # finishing it again, take the newer copy instead of conflicting on it (Fable's code review)
+        self.start(s, top=g, CLAUDE_CODE_SESSION_ID=s)
+        self.cudl("commit", "-f", "g", "-m", "its log, running", env={"CLAUDE_CODE_SESSION_ID": s})
+        self.cudl("sync", "-f", "g")
+        self.assertIn("running_since:", log.read_text())
+        self.cudl("finish", "g", "--keep")
+        self.assertEqual(self.git(self.w, "show", f"HEAD:{rel}"), log.read_text().rstrip("\n"))
+        self.session("session-end", s, g)
+        # an uncommitted edit of main's copy isn't overwritten
+        self.start(s, top=g, CLAUDE_CODE_SESSION_ID=s)
+        self.set_goal(self.w / rel, "being edited in main")
+        self.session("session-end", s, g)
+        self.assertIn("goal: being edited in main", (self.w / rel).read_text())
+        self.git(self.w, "checkout", "--", str(rel))
         # main's copy edited there since: it stays
         self.set_goal(self.w / rel, "written in main")
         self.git(self.w, "commit", "-q", "-m", "a note in main's copy", "--", str(rel))
         self.start(s, top=g, CLAUDE_CODE_SESSION_ID=s)
         self.set_goal(log, "a third goal")
-        out = self.session("session-end", s, g)
+        self.session("session-end", s, g)
         self.assertIn("goal: written in main", self.git(self.w, "show", f"HEAD:{rel}"))
-        self.assertIn(rel.name, out.stderr)
+        ctx = json.loads(self.start(s, top=g, CLAUDE_CODE_SESSION_ID=s).stdout)
+        self.assertIn(rel.name, json.dumps(ctx))  # a notice at the next start: nobody reads an end's stderr
+
+    def test_the_kept_log_is_copied_only_once_committed_and_again_after_a_failed_copy(self):
+        """main's copy takes the kept log only once that log is committed where it is (not while the kept
+        worktree is mid-merge, conflict markers and all); and a copy whose commit failed is tried again at
+        the next end, not taken for an edit made in main (Codex's code review)."""
+        s = "f8f80000-0000-4000-8000-000000000001"
+        self.exchange(s)
+        self.cudl("new", "g", "-r", "alpha")
+        g = self.w / "wt/g"
+        self.start(s, top=g, CLAUDE_CODE_SESSION_ID=s)
+        self.cudl("commit", "-f", "g", "-m", "the log", env={"CLAUDE_CODE_SESSION_ID": s})
+        self.cudl("finish", "g", "--keep")
+        log = next((g / "journal/sessions").glob(f"*-{s[:8]}.md"))
+        rel = log.relative_to(g)
+        before = self.git(self.w, "show", f"HEAD:{rel}")
+        # a merge in progress in the kept worktree: its end doesn't commit there, and nothing is copied
+        (self.w / "notes/clash.md").write_text("main\n")
+        self.cudl("commit", "-m", "main's note")
+        (g / "notes/clash.md").write_text("kept\n")
+        self.git(g, "add", "notes/clash.md")
+        self.git(g, "commit", "-q", "-m", "kept's note")
+        self.sh("git", "merge", "-q", "main", cwd=g, check=False)
+        self.set_goal(log, "mid-merge")
+        self.session("session-end", s, g)
+        self.assertEqual(self.git(self.w, "show", f"HEAD:{rel}"), before)
+        self.git(g, "merge", "--abort")
+        # main's commit fails once: the copy is put back, and the next end copies it
+        flag = self.root / "fail"
+        self.fail_commits(self.w, flag)
+        self.start(s, top=g, CLAUDE_CODE_SESSION_ID=s)
+        self.set_goal(log, "after the merge")
+        self.session("session-end", s, g)
+        self.assertEqual(self.git(self.w, "show", f"HEAD:{rel}"), before)
+        self.assertTrue(self.clean(self.w))
+        flag.unlink()
+        self.start(s, top=g, CLAUDE_CODE_SESSION_ID=s)
+        self.session("session-end", s, g)
+        self.assertIn("goal: after the merge", self.git(self.w, "show", f"HEAD:{rel}"))
 
     # --- what an ended session's end couldn't commit ---
 

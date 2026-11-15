@@ -32,7 +32,7 @@ from cudl.sessions import (
     hook_input, hook_target, lab_descendants, open_sessions, session_home,
 )
 from cudl.features import (
-    check_clean, clean_problems, record_moved_pins, resolve_generated, sync_feature, take_repo, union_blob,
+    check_clean, clean_problems, log_side, record_moved_pins, resolve_generated, sync_feature, take_repo, union_blob,
 )
 
 
@@ -215,6 +215,10 @@ def cmd_finish(a):
             finish_state_file(main).unlink(missing_ok=True)  # nothing, or a plan-less leftover
         if a.stack:
             if a.keep and not (a.feature or a.abandon):
+                if st:
+                    refuse_pending(main)
+                if not (main.main / "wt" / a.stack).is_dir():
+                    raise CudlError(f"no feature {a.stack}")
                 raise CudlError(stack_keep_advice(main, a.stack))
             if a.feature or a.abandon or a.keep:
                 raise CudlError("--stack takes the top feature alone (no other feature, --abandon or --keep)")
@@ -250,15 +254,17 @@ def cmd_finish(a):
 def stack_keep_advice(main, top):
     """What to run instead of `finish --stack <top> --keep`: a stack finish removes each level as it goes."""
     chain = stack_chain(main, top) if feature_live(main, top) else [top]
+    # a bottom whose own parent is finished (kept, say) syncs before it can finish
+    first = [f"`cudl sync -f {chain[0]}`"] if parent_state(main, chain[0]) not in (None, "live") else []
+    bottom = ", ".join(first + [f"`cudl finish {chain[0]} --keep`"])
     if len(chain) < 2:
-        return f"--stack takes no --keep; to keep {top}'s worktree: `cudl finish {top} --keep`"
-    steps = [f"`cudl finish {chain[0]} --keep`"]
+        return f"--stack takes no --keep; to keep {top}'s worktree: {bottom}"
+    steps = [bottom]
     for f in chain[1:]:
         steps += [f"`cudl sync -f {f}`", f"`cudl finish {f}" + (" --keep`" if f != top else "`")]
     return (f"--stack takes no --keep: a stack finish removes each level as it goes. To keep {chain[0]}'s "
-            f"worktree: `cudl finish {chain[0]} --keep`, then `cudl finish --stack {top}` (it syncs each level "
-            f"first). To keep others too, one level at a time, bottom first: {', '.join(steps)} (--keep on "
-            f"each you want kept)")
+            f"worktree: {bottom}, then `cudl finish --stack {top}` (it syncs each level first). To keep "
+            f"others too, one level at a time, bottom first: {', '.join(steps)} (--keep on each you want kept)")
 
 
 def with_trailers(command):
@@ -552,6 +558,10 @@ def merge_finish(main, cur):
         union = union_blob(m, out[1:], "journal.md")
         if union and run(GIT + ["rev-parse", "-q", "--verify", ":journal.md"], m, check=False).stdout.strip() == union[1]:
             allowed.add("journal.md")
+        for path in {e.partition("\t")[2] for e in out[1:]}:  # a session log resolved to its newer side
+            side = log_side(m, out[1:], path, "HEAD", tip)
+            if side and run(GIT + ["rev-parse", "-q", "--verify", f":{path}"], m, check=False).stdout.strip() == side[1]:
+                allowed.add(path)
         unexpected = sorted(set(git(m, "diff-index", "--cached", "--name-only", expected[0]).splitlines()) - allowed) \
             if expected else ["(the merge can't be recomputed)"]
         if unexpected:

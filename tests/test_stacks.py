@@ -442,6 +442,9 @@ class TestStacks(CudlTest):
         self.assertIn("cudl finish --stack c", p.stderr)
         self.assertIn("cudl sync -f b", p.stderr)  # for keeping a level above too
         self.cudl("finish", "a", "--keep")
+        # in stages: once a is finished, b's first step is its sync (Codex's code review)
+        p = self.cudl("finish", "--stack", "c", "--keep", check=False)
+        self.assertIn("`cudl sync -f b`, `cudl finish b --keep`", p.stderr)
         self.cudl("finish", "--stack", "c")
         self.assertTrue((self.w / "wt/a").is_dir())
         self.assertFalse((self.w / "wt/b").exists() or (self.w / "wt/c").exists())

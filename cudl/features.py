@@ -503,9 +503,39 @@ def resolve_generated(top, conflicts, repos, gitlinks=True):
             git(top, "add", c)
         elif c == "journal.md" and union_resolve(top, c):
             print("lab: journal.md: both sides' entries kept (a union merge); check where they meet")
+        elif (got := log_side(top, git(top, "ls-files", "-u", "-z", "--", c).split("\0"), c, "HEAD", "MERGE_HEAD")):
+            git(top, "update-index", "--cacheinfo", f"{got[0]},{got[1]},{c}")
+            git(top, "checkout", "--", c)
         else:
             remaining.append(c)
     return remaining
+
+
+def log_side(top, entries, path, ours, theirs):
+    """(mode, blob) of the newer side of a conflicted session log, from its index entries (`mode sha
+    stage<TAB>path`): the side whose history (`ours` or `theirs`, refs) had the other side's version. A log
+    copied from one branch to the other (`finish --keep`'s copy in main) and committed again where it
+    came from conflicts only that way. None for anything else."""
+    if not (path.startswith("journal/sessions/") and path.endswith(".md")):
+        return None
+    stages = {}
+    for entry in entries:
+        meta, _, p = entry.partition("\t")
+        if p == path and len(meta.split()) == 3:
+            mode, sha, n = meta.split()
+            stages[n] = mode, sha
+
+    def had(ref, blob):
+        out = git(top, "log", "--raw", "--no-abbrev", "--no-renames", "--format=", ref, "--", path, check=False)
+        return blob in {x for line in out.splitlines() for x in line.split()[2:4]}
+
+    if not {"2", "3"} <= set(stages):
+        return None
+    if had(ours, stages["3"][1]):
+        return stages["2"]
+    if had(theirs, stages["2"][1]):
+        return stages["3"]
+    return None
 
 
 def union_blob(top, entries, path):
