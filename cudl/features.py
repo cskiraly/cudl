@@ -34,7 +34,7 @@ from cudl.stack import (
 )
 from cudl.sessions import (
     PARENT_ENV, SESSION_ID_RE, commit_memory, current_session, hook_input, hook_target, link_session,
-    memory_of_others, pins_to_record, say_left,
+    descendants, memory_left, pins_to_record, say_left, session_tree,
 )
 
 
@@ -275,6 +275,27 @@ def lab_path_known(top, p, head=True):
             or (head and bool(git(top, "ls-tree", "--name-only", "HEAD", "--", p, check=False))))
 
 
+def others_logs(w, sid, merging):
+    """The changed session logs here that a whole `cudl commit` by session sid leaves: every other
+    session's, but those of sessions that ended (`ended:`, no `running_since:`: their ends couldn't commit
+    them, and in main no sync will); sid's own and its descendants' are its to commit. During a lab merge
+    only the untracked ones: a log the merge brings is staged, never untracked. Without a session (yours,
+    from a shell), none: you take all."""
+    if not sid:
+        return []
+    out = []
+    for x, _, p in status_entries(w.top, "journal/sessions"):
+        if not p.endswith(".md") or (merging and x != "?") or not (w.top / p).is_file():
+            continue
+        fm = readable_frontmatter(w.top / p)
+        if fm.get("session") and fm["session"] != sid and not (fm.get("ended") and not fm.get("running_since")):
+            out.append((p, fm["session"]))
+    if not out:
+        return []
+    mine = descendants(session_tree(w), sid)
+    return [p for p, s in out if s not in mine]
+
+
 def cmd_commit(a):
     w = Lab.find()
     repos = w.repos()
@@ -366,14 +387,26 @@ def cmd_commit(a):
             if there:
                 git(w.top, "add", "--", *there)
         else:
+            sid = current_session(w)
+            others = others_logs(w, sid, merging)
             strays = add_all(w.top)
             # in main, what another running session wrote in the shared memory is its own to commit
-            staged = [] if w.feature or merging else git(w.top, "diff", "--cached", "--name-only", "-z", "--",
-                                                          "memory").split("\0")
-            theirs = memory_of_others(w, current_session(w), [p for p in staged if p])
+            staged = [] if w.feature or merging else git(w.top, "diff", "--cached", "--name-only", "--no-renames",
+                                                          "-z", "--", "memory").split("\0")
+            theirs = memory_left(w, sid, [p for p in staged if p])
             if theirs:
                 git(w.top, "--literal-pathspecs", "reset", "-q", "--", *theirs)  # its file stays as it is
                 say_left(theirs)
+            if others:
+                # their logs stay as they are, staged or not; the index lists exactly the logs committed
+                git(w.top, "--literal-pathspecs", "reset", "-q", "--", *others)
+                build_commit_index(w.top, [p for p in git(w.top, "diff", "--cached", "--name-only", "--no-renames",
+                                                          "-z", "--", "journal/sessions").split("\0") if p])
+                git(w.top, "add", "--", "journal/INDEX.md")
+                names = sorted({readable_frontmatter(w.top / p).get("session", "")[:8] for p in others} - {""})
+                print(f"journal: left {len(others)} other sessions' log{'s' if len(others) != 1 else ''} "
+                      f"(sessions {', '.join(names[:4])}{' …' if len(names) > 4 else ''}): theirs to commit, "
+                      f"by their own commit or end (your commit from a shell takes all)")
         if (only and not git_ok(w.top, "diff", "--cached", "--quiet", "--", *only)) or \
                 (not only and (has_staged(w.top) or merging)):
             trailers = []
@@ -472,9 +505,39 @@ def resolve_generated(top, conflicts, repos, gitlinks=True):
             git(top, "add", c)
         elif c == "journal.md" and union_resolve(top, c):
             print("lab: journal.md: both sides' entries kept (a union merge); check where they meet")
+        elif (got := log_side(top, git(top, "ls-files", "-u", "-z", "--", c).split("\0"), c, "HEAD", "MERGE_HEAD")):
+            git(top, "update-index", "--cacheinfo", f"{got[0]},{got[1]},{c}")
+            git(top, "checkout", "--", c)
         else:
             remaining.append(c)
     return remaining
+
+
+def log_side(top, entries, path, ours, theirs):
+    """(mode, blob) of the newer side of a conflicted session log, from its index entries (`mode sha
+    stage<TAB>path`): the side whose history (`ours` or `theirs`, refs) had the other side's version. A log
+    copied from one branch to the other (`finish --keep`'s copy in main) and committed again where it
+    came from conflicts only that way. None for anything else."""
+    if not (path.startswith("journal/sessions/") and path.endswith(".md")):
+        return None
+    stages = {}
+    for entry in entries:
+        meta, _, p = entry.partition("\t")
+        if p == path and len(meta.split()) == 3:
+            mode, sha, n = meta.split()
+            stages[n] = mode, sha
+
+    def had(ref, blob):
+        out = git(top, "log", "--raw", "--no-abbrev", "--no-renames", "--format=", ref, "--", path, check=False)
+        return blob in {x for line in out.splitlines() for x in line.split()[2:4]}
+
+    if not {"2", "3"} <= set(stages):
+        return None
+    if had(ours, stages["3"][1]):
+        return stages["2"]
+    if had(theirs, stages["2"][1]):
+        return stages["3"]
+    return None
 
 
 def union_blob(top, entries, path):
@@ -588,14 +651,15 @@ def record_moved_pins(w, why):
     return record
 
 
-def clean_problems(fw, skip=()):
+def clean_problems(fw, skip=(), owned=True):
     """What stops a sync or finish: uncommitted work, an operation in progress. Moved pins that
     `record_moved_pins` would record don't count, nor what's untracked under code/ (code_strays), nor the
-    paths in `skip` (log_leftovers: the caller commits those)."""
+    paths in `skip` (log_leftovers: the caller commits those); nor, without `owned`, the code repos the
+    feature owns (a lab-only sync neither reads nor moves them)."""
     problems = []
     for r in fw.repos().values():
         d = fw.top / r.path
-        if not is_checkout(d):
+        if not is_checkout(d) or (not owned and head_branch(d) == fw.feature):
             continue
         what = busy(d)
         if what:
@@ -632,22 +696,79 @@ def logs_hint(fw, logs):
 def cmd_sync(a):
     w = Lab.find()
     require_feature(w)
-    sync_feature(w, rebase=a.rebase, force=a.force, reparent_abandoned=a.reparent)
+    if a.lab_only and (a.rebase or a.reparent):
+        raise CudlError("--lab-only leaves the code and the parent records as they are: run --rebase or "
+                        "--reparent on its own")
+    sync_feature(w, rebase=a.rebase, force=a.force, reparent_abandoned=a.reparent, lab_only=a.lab_only)
 
 
-def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=True):
+def rehearse_sync(w, feat, targets, follows, main_branch, lab=True, rebases=False):
+    """The merges the sync is about to make, rehearsed before the first write so that none stops it
+    half-way: each code repo's merge (`targets`, those not already merged), in the order they're made,
+    with `git merge-tree`, after `rebases` if any; and, with `lab`, an untracked file where the lab
+    merge adds a path (git would refuse to start it). The first code merge to conflict with nothing
+    merged before it stops in place, to be resolved there, as it always did, and so does the lab
+    merge, the last, with its pins and index resolved. Refuses with what conflicts and the way on.
+    Writes objects at most."""
+    problems, repos, merged = [], w.repos(), rebases
+    for name, (base, sha) in targets.items():
+        d = w.top / repos[name].path
+        if is_ancestor(d, sha, feat):
+            continue
+        p = run(GIT + ["merge-tree", "--write-tree", "--name-only", "--no-messages", feat, sha], d, check=False)
+        if p.returncode > 1:
+            raise CudlError(f"nothing synced: git couldn't rehearse {name}'s merge of {base}: "
+                            f"{(p.stderr or p.stdout).strip()}")
+        if p.returncode == 1:
+            if not merged:
+                break  # the sync stops there, in the merge, with nothing merged before it
+            files = p.stdout.split("\n\n")[0].splitlines()[1:]
+            problems.append(f"{name}: merging {base} would conflict in {', '.join(files[:5])}"
+                            f"{' …' if len(files) > 5 else ''}, after the merges before it: merge it where it is "
+                            f"(git -C {d} merge {base}), resolve, `cudl commit -a -m …`, then sync again")
+        merged = True
+    else:
+        if lab and not is_ancestor(w.top, follows, "HEAD"):
+            p = run(GIT + ["merge-tree", "--write-tree", "--no-messages", "HEAD", follows], w.top, check=False)
+            if p.returncode > 1:
+                raise CudlError(f"nothing synced: git couldn't rehearse the lab's merge of {main_branch}: "
+                                f"{(p.stderr or p.stdout).strip()}")
+            tree = p.stdout.split("\n", 1)[0].strip()
+            added = git(w.top, "diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", "HEAD", tree,
+                        check=False).split("\0") if tree else []
+            in_way = []
+            for a in filter(None, added):
+                parts = Path(a).parts
+                # the path, or a file where a directory on the way to it goes: untracked, not ignored (git
+                # replaces ignored files, and a tracked one the merge removes)
+                for q in [str(Path(*parts[:i + 1])) for i in range(len(parts))]:
+                    if git(w.top, "ls-files", "--others", "--exclude-standard", "-z", "--", q, check=False):
+                        in_way.append(a)
+                        break
+            if in_way:
+                problems.append(f"the lab: merging {main_branch} adds {', '.join(in_way[:5])}, where this worktree "
+                                f"has untracked files: move them aside, then sync again")
+    if problems:
+        code = any(not x.startswith("the lab:") for x in problems)
+        raise CudlError("nothing synced:\n  " + "\n  ".join(problems)
+                        + ("\nor, for main's lab changes alone (an upgrade): cudl sync --lab-only" if code else ""))
+
+
+def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=True, lab_only=False):
     """Bring a feature up to date with what it follows: its parent while that's live, else the
-    integration branches and main. Every check comes before the first write; with `rebase`, a
-    child of a rewritten parent has its own commits moved onto it (see rebase_checks)."""
+    integration branches and main. Every check comes before the first write, and every merge is
+    rehearsed (rehearse_sync); with `rebase`, a child of a rewritten parent has its own commits moved
+    onto it (see rebase_checks). With `lab_only`, only the lab: the code branches it owns, and what
+    records their relation to a parent, wait for a full sync."""
     feat = w.feature
     repos = w.repos()
-    problems = clean_problems(w, skip=log_leftovers(w))
+    problems = clean_problems(w, skip=log_leftovers(w), owned=not lab_only)
     if problems:
         raise CudlError("sync: commit first (cudl commit):\n  " + "\n  ".join(problems))
     # a commit that can't be signed stops it partway: a probe before the first write, for the lab and for
     # each repo the feature owns (its merges and rebases commit there) that signs another way
     signers = {}
-    for d in [w.top, *(w.top / r.path for r in repos.values() if head_branch(w.top / r.path) == feat)]:
+    for d in [w.top, *(w.top / r.path for r in repos.values() if head_branch(w.top / r.path) == feat and not lab_only)]:
         how = git(d, "config", "--get-regexp", r"^(commit\.gpgsign|gpg\..*|user\.signingkey)$", check=False)
         signers.setdefault(how, d)
     for d in signers.values():
@@ -658,7 +779,7 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
         raise CudlError(f"{parent}, which {feat} is stacked on, was abandoned (or its finish is no longer on "
                         f"main). {feat} still contains its commits. To go on without it: cudl sync --reparent "
                         f"(then drop its commits by hand if they shouldn't be merged), or abandon {feat} too")
-    stacked = stacked_repos(w, feat, parent, state, done) if parent else []
+    stacked = stacked_repos(w, feat, parent, state, done) if parent and not lab_only else []
     bad = [s for s in stacked if s.state == "tangled" or (s.state == "rewritten" and not rebase)]
     if bad:
         raise CudlError(f"nothing synced: {parent} was rewritten since {feat} last took it in\n  "
@@ -685,7 +806,7 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
     targets = {}  # what to merge, resolved once: a branch moving meanwhile doesn't change what's recorded
     for r in repos.values():
         d = w.top / r.path
-        if is_checkout(d) and head_branch(d) == feat:
+        if is_checkout(d) and head_branch(d) == feat and not lab_only:
             s = next((s for s in stacked if s.repo.name == r.name), None)
             base = s.onto if s else base_of(d, feat, r)
             why = base_problem(d, r, base)
@@ -698,6 +819,10 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
             if not sha:
                 raise CudlError(f"nothing synced: {r.name}'s base {base} isn't a commit")
             targets[r.name] = (base, sha)
+
+    # the repos a rebase moves aren't merged; the lab after a remade parent merges from other bases than now
+    rehearse_sync(w, feat, {n: t for n, t in targets.items() if n not in {s.repo.name for s in todo}},
+                  follows, main_branch, lab=not twins, rebases=bool(todo))
 
     # writes from here on
     adopt_legacy(Lab(w.main))  # freezes the judgements made above (ids for features made before them)
@@ -731,7 +856,7 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
                           f"{feat}'s earlier changes; worth a look: git -C {s.dir} diff {short(expected)} {feat}")
             git(s.dir, "config", f"branch.{feat}.cudlparenttip", s.target)
             forget_rebase(s.dir, feat)
-    if parent and state != "live":
+    if parent and state != "live" and not lab_only:
         # the parent is finished (or given up): every stacked repo passed the checks above
         for s in stacked:
             git(s.dir, "config", f"branch.{feat}.cudlbase", s.onto)
@@ -798,6 +923,15 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
         if has_staged(w.top):
             git(w.top, "commit", "-q", "-m", trailed(f"cudl: sync {feat} with {main_branch}"))
     keep_since(w, old)
+    if lab_only:
+        for r in repos.values():
+            d = w.top / r.path
+            if is_checkout(d) and head_branch(d) == feat:
+                base = follow_base(w, feat, r, d)  # where the parent went, once it's gone
+                n = run(GIT + ["rev-list", "--count", f"{feat}..{base}"], d, check=False).stdout.strip()
+                if n and n != "0":
+                    print(f"lab-only: {r.name}'s base {base} not merged ({n} commit{'s' if n != '1' else ''}; "
+                          f"`cudl sync` merges it)")
     print("in sync")
 
 

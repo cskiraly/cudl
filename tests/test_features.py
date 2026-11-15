@@ -828,7 +828,7 @@ class TestFeatures(CudlTest):
         before = self.head(f1)
         p = self.cudl("sync", cwd=f1, check=False)
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn("would be overwritten by merge", p.stderr)
+        self.assertIn("untracked file", p.stderr)  # found by the rehearsal now, before git's merge would say it
         self.assertIn("code/gamma", p.stderr)
         self.assertNotIn("nothing added to commit", p.stderr)
         self.assertEqual(self.head(f1), before)
@@ -841,6 +841,152 @@ class TestFeatures(CudlTest):
         self.assertEqual(self.head(f1 / "code/gamma"), self.pin(f1, "code/gamma"))
         self.assertEqual(self.head(f1 / "code/beta"), self.pin(self.w, "code/beta"))
         self.assertNotEqual(self.pin(self.w, "code/beta"), old_beta)
+
+    # --- sync rehearses its merges; a lab-only sync ---
+
+    def test_sync_that_would_conflict_refuses_before_it_writes(self):
+        """A feature owning alpha (whose base merges cleanly) and beta (whose base conflicts): sync names
+        beta and the file, and writes nothing, not alpha's merge, not an ended session's log
+        (segmentation-lab's report, 10-25: conflicts stopped syncs partway)."""
+        self.cudl("new", "f1", "-r", "alpha", "-r", "beta")
+        f1 = self.w / "wt/f1"
+        self.work(f1, "beta", "b", "feature\n", "f1's b")
+        for repo, branch, name, text in (("alpha", "dev", "a2", "2\n"), ("beta", "main", "b", "main\n")):
+            (self.w / "code" / repo / name).write_text(text)
+            self.git(self.w / "code" / repo, "add", name)
+            self.git(self.w / "code" / repo, "commit", "-q", "-m", f"main's {name}")
+        self.cudl("commit", "-m", "main moves")
+        sid = "5a5a5a5a-0000-4000-8000-000000000001"
+        self.session("session-start", sid, f1)
+        log = next((f1 / "journal/sessions").glob(f"*-{sid[:8]}.md"))
+        log.write_text("".join(l for l in log.read_text().splitlines(keepends=True) if not l.startswith("running_since:"))
+                       .replace("\nstarted:", "\nended: 2026-11-15T00:00:00+01:00\nstarted:", 1))
+        heads = {r: self.head(f1 / "code" / r) for r in ("alpha", "beta")}
+        lab = self.head(f1)
+        p = self.cudl("sync", cwd=f1, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("beta", p.stderr)
+        self.assertIn("conflict", p.stderr)
+        self.assertNotIn("alpha:", p.stderr)
+        self.assertEqual({r: self.head(f1 / "code" / r) for r in ("alpha", "beta")}, heads)
+        self.assertEqual(self.head(f1), lab)
+        self.assertIn(log.name, self.git(f1, "status", "--porcelain"))
+
+    def test_a_lab_conflict_stops_in_the_lab_merge_after_the_code_merges(self):
+        """A lab file changed on both sides isn't refused up front: the lab merge is the last, so it stops
+        in it, pins and index resolved, as it always did, and `cudl commit` concludes it (Fable's code
+        review: the up-front refusal's hand merge was the worse path). journal.md changed on both sides,
+        in a lab without the template's attribute, isn't among its conflicts."""
+        attrs = self.w / ".gitattributes"
+        attrs.write_text("".join(l for l in attrs.read_text().splitlines(True) if not l.startswith("journal.md ")))
+        self.cudl("commit", "--lab", ".gitattributes", "-m", "an older lab's attributes")
+        self.cudl("new", "f1", "-r", "alpha")
+        f1 = self.w / "wt/f1"
+        for top, text in ((f1, "feature\n"), (self.w, "main\n")):
+            (top / "notes/x.md").write_text(text)
+            with open(top / "journal.md", "a") as f:
+                f.write(f"- {text}")
+            self.cudl("commit", "-m", "x", cwd=top)
+        (self.w / "code/alpha/a2").write_text("2\n")
+        self.git(self.w / "code/alpha", "add", "a2")
+        self.git(self.w / "code/alpha", "commit", "-q", "-m", "main's a2")
+        self.cudl("commit", "-m", "main moves")
+        head = self.head(f1 / "code/alpha")
+        p = self.cudl("sync", cwd=f1, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("lab merge conflicts in: notes/x.md", p.stderr)
+        self.assertNotEqual(self.head(f1 / "code/alpha"), head)  # the code merge before it went through
+        (f1 / "notes/x.md").write_text("both\n")
+        self.cudl("commit", "-m", "merged main", cwd=f1)
+        journal = (f1 / "journal.md").read_text()
+        self.assertIn("- feature", journal)
+        self.assertIn("- main", journal)
+        self.assertTrue(self.clean(f1))
+
+    def test_sync_refuses_an_untracked_file_in_the_way_before_the_code_merges(self):
+        """A stray where main adds a repo (the clean check lets strays under code/ through): refused before
+        alpha's clean merge, not after it (Codex's plan review)."""
+        self.cudl("new", "f1", "-r", "alpha")
+        f1 = self.w / "wt/f1"
+        (f1 / "code/gamma").symlink_to(f1 / "code/alpha")
+        (self.w / "code/alpha/a2").write_text("2\n")
+        self.git(self.w / "code/alpha", "add", "a2")
+        self.git(self.w / "code/alpha", "commit", "-q", "-m", "main's a2")
+        self.cudl("commit", "-m", "main moves")
+        self.cudl("add", "gamma", str(self.upstream("gamma", "main")))
+        head = self.head(f1 / "code/alpha")
+        p = self.cudl("sync", cwd=f1, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("code/gamma", p.stderr)
+        self.assertEqual(self.head(f1 / "code/alpha"), head)
+
+    def test_a_lab_only_sync_leaves_the_code_alone(self):
+        """`sync --lab-only` takes main's lab (an upgrade, a note) and leaves the code branches the feature
+        owns where they are, conflicting base and all, and says so; with --rebase it is refused."""
+        self.cudl("new", "f1", "-r", "beta")
+        f1 = self.w / "wt/f1"
+        self.work(f1, "beta", "b", "feature\n", "f1's b")
+        (self.w / "code/beta/b").write_text("main\n")
+        self.git(self.w / "code/beta", "add", "b")
+        self.git(self.w / "code/beta", "commit", "-q", "-m", "main's b")
+        (self.w / "notes/n.md").write_text("from main\n")
+        self.cudl("commit", "-m", "main moves")
+        head = self.head(f1 / "code/beta")
+        out = self.cudl("sync", "--lab-only", cwd=f1).stdout
+        self.assertTrue((f1 / "notes/n.md").is_file())
+        self.assertEqual(self.head(f1 / "code/beta"), head)
+        self.assertEqual(self.pin(f1, "code/beta"), head)
+        self.assertIn("beta", out)
+        self.assertIn("not merged", out)
+        self.assertTrue(self.clean(f1))
+        p = self.cudl("sync", "--lab-only", "--rebase", cwd=f1, check=False)
+        self.assertNotEqual(p.returncode, 0)
+
+    def test_an_upgrade_that_replaces_a_tracked_directory_isn_t_in_the_way(self):
+        """An older lab's tracked `.claude/skills/wrap/` becomes a link at an upgrade: the rehearsal counted
+        the directory as an untracked file in the way (Codex's code review); only untracked files count."""
+        self.cudl("new", "f1", "-r", "alpha")
+        f1 = self.w / "wt/f1"
+        d = self.w / "tools/old"
+        d.mkdir(parents=True)
+        (d / "x").write_text("x\n")
+        self.cudl("commit", "-m", "a tracked directory", cwd=self.w)
+        self.cudl("sync", cwd=f1)
+        self.git(self.w, "rm", "-q", "-r", "tools/old")
+        (self.w / "tools").mkdir(exist_ok=True)
+        (self.w / "tools/old").symlink_to("../notes")
+        self.cudl("commit", "-m", "the directory becomes a link")
+        self.cudl("sync", cwd=f1)
+        self.assertTrue((f1 / "tools/old").is_symlink())
+
+    def test_a_lab_only_sync_after_the_parent_finished(self):
+        """A lab-only sync of a child whose parent is finished leaves the parent records for the full sync,
+        and names the base the full sync merges (where the parent went, not the parent: the code review)."""
+        self.stack("p", "c")
+        ct = self.w / "wt/c"
+        self.cudl("finish", "p")
+        (self.w / "code/alpha/m").write_text("m\n")
+        self.git(self.w / "code/alpha", "add", "m")
+        self.git(self.w / "code/alpha", "commit", "-q", "-m", "main moves on")
+        self.cudl("commit", "-m", "main moves")
+        out = self.cudl("sync", "--lab-only", cwd=ct).stdout
+        self.assertIn("alpha's base dev not merged", out)
+        self.assertEqual(self.git(self.w, "config", "branch.feat/c.cudlparent"), "p")  # for the full sync
+        out = self.cudl("sync", cwd=ct).stdout
+        self.assertIn("p is finished", out)
+        self.assertEqual(self.sh("git", "config", "branch.feat/c.cudlparent", cwd=self.w, check=False).stdout, "")
+
+    def test_a_lab_only_sync_leaves_owned_code_in_flight_alone(self):
+        """An owned repo with uncommitted work, or a merge stopped in it: nothing in a lab-only sync reads or
+        moves it, so it doesn't refuse (Fable's code review)."""
+        self.cudl("new", "f1", "-r", "alpha")
+        f1 = self.w / "wt/f1"
+        (f1 / "code/alpha/wip").write_text("in flight\n")
+        (self.w / "notes/n.md").write_text("from main\n")
+        self.cudl("commit", "-m", "a note")
+        self.cudl("sync", "--lab-only", cwd=f1)
+        self.assertTrue((f1 / "notes/n.md").is_file())
+        self.assertTrue((f1 / "code/alpha/wip").is_file())
 
     def test_sync_checks_signing_before_it_writes(self):
         """Codex's review of the plan: a merge whose commit failed on signing (a dead agent socket, often

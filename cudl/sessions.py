@@ -12,17 +12,17 @@ import time
 from pathlib import Path
 
 from cudl.core import (
-    CudlError, HANDOFF_LIMIT, MARKER, MEMORY_INDEX_LIMIT, RECENT_SESSIONS, busy, common_dir,
+    CudlError, GIT, HANDOFF_LIMIT, MARKER, MEMORY_INDEX_LIMIT, RECENT_SESSIONS, busy, changed_paths, common_dir,
     conflicted, git, git_ok, head_branch, head_sha, is_checkout, lab_changes, lab_lock, one_line,
-    pinned, pinned_head, short, status_entries,
+    pinned, pinned_head, run, short, status_entries,
 )
 from cudl.lab import Lab, keep_since, lab_tops, read_marker, repo_line
 from cudl.journal import (
-    build_index, commit_session_dirs, commit_with_index, create_log, drop_frontmatter,
+    INDEX, build_index, commit_session_dirs, commit_with_index, create_log, drop_frontmatter,
     parse_frontmatter, read_frontmatter, readable_frontmatter, select_paths, session_file, sessions_dir,
     update_frontmatter,
 )
-from cudl.stack import lab_parent, parent_state
+from cudl.stack import feature_finished, lab_parent, parent_state
 
 
 def current_session(lab=None):
@@ -603,18 +603,85 @@ def had_exchange(transcript, agent):
 # relative to the session's working directory unless absolute.
 WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 PATCH_FILE_RE = re.compile(r"\*\*\* (?:(?:Add|Update|Delete) File|Move to): ([^\n\\\"]+)")
+# Shell commands: Claude Code's Bash tool, and Codex's shell calls (its `exec` tool runs a script that
+# calls exec_command; older ones were exec_command or shell themselves).
+CODEX_SHELL = ("exec", "exec_command", "shell", "local_shell")
+
+
+def shell_text(text):
+    """A Codex call's command text as the shell sees it: its arguments' `cmd` (a JSON object), or the
+    script of its `exec` tool, whose command strings are escaped as JavaScript strings."""
+    try:
+        args = json.loads(text)
+    except ValueError:
+        args = None
+    if isinstance(args, dict):
+        cmd = args.get("cmd") or args.get("command") or ""
+        return " ".join(map(str, cmd)) if isinstance(cmd, list) else str(cmd)
+    return text.replace("\\\\", "\0").replace('\\"', '"').replace("\\n", "\n").replace("\\t", "\t").replace("\0", "\\")
+
+
+SHELL_SPLIT_RE = re.compile(r"&&|\|\||[;|\n]")
+
+
+def shell_writes(text, under):
+    """The files directly in directory `under` that a shell command's text writes or removes, by what
+    it says, not what it mentions: the target of a redirect (`>`, `>>`, `2>`, `&>`); every operand of
+    `tee`, `sed -i`, `perl -i`, `rm`, `mv` (both names); the last operand of `cp` or `install` (or
+    the files a copy into the directory itself lands as); Python's `open(…, 'w'|'a'|'x')` or
+    `.write_text(`, on the path or on a name it was given to (`p = '…'`). A path counts spelled
+    absolute or as `<dir>/<name>` from the lab's top (`./` before it allowed), not under another
+    directory (a feature's copy). A heuristic: a path built otherwise (`cd <dir> && cat > x`,
+    `Path(dir) / name`) isn't seen. Returns absolute paths."""
+    under = Path(under)
+    if f"{under.name}/" not in text:
+        return set()
+    name = r"([^\s'\"`;|&<>()\\#]+)"
+    path = rf"(?:{re.escape(str(under))}/|(?<![^\s'\"=>(|;&])(?:\./)?{re.escape(under.name)}/){name}"
+    end = r"(?=$|[\s'\"`;|&)\\])"
+    exact = re.compile(rf"(?:{re.escape(str(under))}/|(?:\./)?{re.escape(under.name)}/)([^/]+)")
+    out = set()
+    for f in (rf"(?<![=\-<])(?:\d|&)?>{{1,2}}\|?\s*['\"]?{path}{end}",
+              rf"\bopen\(\s*['\"]{path}['\"]\s*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax]",
+              rf"['\"]{path}['\"]\s*\)\s*\.write_(?:text|bytes)\("):
+        out.update(m.group(1) for m in re.finditer(f, text))
+    for m in re.finditer(rf"\b(\w+)\s*=\s*(?:[\w.]*Path\(\s*)?['\"]{path}['\"]", text):
+        var = re.escape(m.group(1))
+        if re.search(rf"\bopen\(\s*{var}\s*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax]|\b{var}\.write_(?:text|bytes)\(", text):
+            out.add(m.group(2))
+    for part in SHELL_SPLIT_RE.split(text):
+        try:
+            words = shlex.split(part, comments=True)
+        except ValueError:
+            words = part.split()
+        while words and (re.fullmatch(r"\w+=.*", words[0]) or words[0] in ("sudo", "command", "env", "then", "do")):
+            words = words[1:]
+        if not words:
+            continue
+        cmd, args = Path(words[0]).name, [w for w in words[1:] if not re.fullmatch(r"\d?>&?\S*|&>\S*", w)]
+        names = [m.group(1) for w in args if (m := exact.fullmatch(w))]
+        if cmd in ("tee", "rm", "mv") or (cmd in ("sed", "perl") and any(re.fullmatch(r"-[a-zA-Z]*i\S*", w) for w in args)):
+            out.update(names)
+        if cmd in ("cp", "install", "mv") and len(args) > 1 and not any(w == "-t" or w.startswith("--target-directory") for w in args):
+            last = args[-1].rstrip("/")
+            if exact.fullmatch(args[-1]) and cmd != "mv":
+                out.add(exact.fullmatch(args[-1]).group(1))
+            elif last in (str(under), under.name, f"./{under.name}"):
+                out.update(Path(w).name for w in args[:-1] if not w.startswith("-"))
+    return {str(under / n) for n in out if n.endswith(".md") or "/" not in n}
 
 
 def files_written(transcript, under):
-    """The files directly in directory `under` that a transcript shows its session writing, by a file
-    tool or a patch (a mention elsewhere, a read, doesn't count), relative to under's parent; none if
-    the transcript can't be read."""
-    out, needle, cwd = set(), str(under).encode(), None
+    """The files directly in directory `under` that a transcript shows its session writing: by a file
+    tool, a patch, or a shell command that writes it (shell_writes; a mention elsewhere, a read,
+    doesn't count), relative to under's parent; none if the transcript can't be read."""
+    out, cwd = set(), None
+    needles = (str(under).encode(), f"{Path(under).name}/".encode(), b"apply_patch", b'"cwd"')
     try:
         with open(transcript, "rb") as f:
             for line in f:
                 # what can name a file there: its path, a patch, or a Codex record of the working directory
-                if needle not in line and b"apply_patch" not in line and b'"cwd"' not in line:
+                if not any(n in line for n in needles):
                     continue
                 try:
                     r = json.loads(line)
@@ -630,12 +697,17 @@ def files_written(transcript, under):
                     if pl.get("name") == "apply_patch" or "apply_patch" in text:
                         out.update(os.path.join(cwd, p.rstrip()) if cwd and not p.startswith("/") else p.rstrip()
                                    for p in PATCH_FILE_RE.findall(text))
+                    if pl.get("name") in CODEX_SHELL:
+                        out.update(shell_writes(shell_text(text), under))
                 msg = r.get("message")
                 content = msg.get("content") if isinstance(msg, dict) else None
                 for c in content if isinstance(content, list) else []:
-                    if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") in WRITE_TOOLS \
-                            and isinstance(c.get("input"), dict):
+                    if not (isinstance(c, dict) and c.get("type") == "tool_use" and isinstance(c.get("input"), dict)):
+                        continue
+                    if c.get("name") in WRITE_TOOLS:
                         out.add(str(c["input"].get("file_path") or c["input"].get("notebook_path") or ""))
+                    elif c.get("name") == "Bash":
+                        out.update(shell_writes(str(c["input"].get("command") or ""), under))
     except (OSError, TypeError, UnicodeDecodeError):
         return set()
     under = Path(under)
@@ -643,47 +715,153 @@ def files_written(transcript, under):
             if Path(p).parent == under}
 
 
+def session_tree(w):
+    """{session: {sessions it started}}, by the `parent:` of every log in the lab: one scan."""
+    tree = {}
+    for top in lab_tops(w):
+        for p in sessions_dir(top).glob("*.md"):
+            fm = readable_frontmatter(p)
+            if fm.get("parent") and fm.get("session"):
+                tree.setdefault(fm["parent"], set()).add(fm["session"])
+    return tree
+
+
+def descendants(tree, sid):
+    found, todo = set(), [sid]
+    while todo:
+        for k in tree.get(todo.pop(), ()):
+            if k not in found and k != sid:
+                found.add(k)
+                todo.append(k)
+    return found
+
+
+def session_writes(w, sid, under, changed, tree=None):
+    """The changed files in `under` that session sid wrote: by its transcript, its Claude Code subagents'
+    (`<transcript>/subagents/`, which its own doesn't show), and the transcripts of the sessions it
+    started that have logs of their own (`parent:` sid, and theirs: a Codex it ran, a `claude -p`)."""
+    def transcripts(s):
+        home = session_home(w, s)[1]
+        fm = readable_frontmatter(home) if home else {}
+        t = find_transcript(s, fm.get("agent") or "claude", fm.get("transcript"))
+        if not t:
+            return []
+        try:
+            subs = sorted(Path(t).with_suffix("").glob("subagents/*.jsonl"))
+        except OSError:
+            subs = []
+        return [t, *map(str, subs)]
+
+    found = set()
+    for s in [sid, *sorted(descendants(tree if tree is not None else session_tree(w), sid))]:
+        for t in transcripts(s):
+            found |= files_written(t, under) & set(changed)
+    return found
+
+
 def memory_of_others(w, sid, changed):
-    """{path: session} of these changed files of main's memory/ that another session still running wrote,
-    by its transcript, and session sid didn't: that session's own commit or end takes them. A write no
-    transcript shows (by a shell command, say) is anybody's; a subagent's, its parent's to say. With no
-    session (sid None: yours, from a shell), none: what a session that crashed wrote would wait for good."""
+    """{path: session} of these changed files of main's memory/ that another session still running wrote
+    (session_writes: with its subagents and the sessions it started), and session sid didn't: that
+    session's own commit or end takes them. A write no transcript shows (by a computed path, say) is
+    anybody's. With no session (sid None: yours, from a shell), none: what a session that crashed wrote
+    would wait for good."""
     mem, theirs = w.main / "memory", {}
     if not changed or not sid:
         return theirs
     running = dict.fromkeys(s for top in lab_tops(w) for s in open_sessions(Lab(top), but=(sid,)))
-
-    def written(s):
-        home = session_home(w, s)[1]
-        fm = readable_frontmatter(home) if home else {}
-        t = None if fm.get("parent") else find_transcript(s, fm.get("agent") or "claude", fm.get("transcript"))
-        return files_written(t, mem) & set(changed) if t else set()
-
+    tree = session_tree(w) if running else {}
     for s in running:
-        for p in written(s):
+        home = session_home(w, s)[1]
+        if home and readable_frontmatter(home).get("parent"):
+            continue  # a started session's writes are its parent's (session_writes), whose commit or end takes them
+        for p in session_writes(w, s, mem, changed, tree):
             theirs.setdefault(p, s)
-    mine = written(sid) if theirs and sid else set()
+    mine = session_writes(w, sid, mem, changed, tree) if theirs else set()
     return {p: s for p, s in theirs.items() if p not in mine}
 
 
-def say_left(theirs, out=sys.stdout):
-    for p, s in sorted(theirs.items()):
-        print(f"memory: left {p} for session {s[:8]}, which wrote it and is still running (its own commit or end "
-              f"takes it; if that session is gone, yours does: `cudl commit --lab {p}`)", file=out)
+INDEX_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+
+
+def index_links(text):
+    """The memory files an index's lines link (`[…](name.md)`, `(./name.md)`, a `#part` dropped), by
+    name; a link out of the directory (`../notes/x.md`) or elsewhere isn't one."""
+    out = set()
+    for line in text.splitlines():
+        for m in INDEX_LINK_RE.findall(line):
+            m = re.split(r"[#?]", m, maxsplit=1)[0]
+            m = m[2:] if m.startswith("./") else m
+            if m and "/" not in m and ":" not in m:
+                out.add(m)
+    return out
+
+
+def index_holds(top, take, left):
+    """{path: (session, names)} of memory paths a commit of `take` must leave besides `left` (path:
+    session), so that the committed index never points at a file its commit lacks: memory/MEMORY.md
+    when a line HEAD's index doesn't have links a memory file that is there but that the commit won't
+    hold (neither in HEAD nor added by it); and while the index stays as HEAD has it with a change
+    this commit doesn't take (that one, or another session's), the deletions of files HEAD's index
+    links."""
+    index, top = "memory/MEMORY.md", Path(top)
+    rest = {p for p in take if p not in left}
+    head = git(top, "show", f"HEAD:{index}", check=False)
+    out, who, stays = {}, left.get(index), False
+    if index in rest:
+        try:
+            now = (top / index).read_text()
+        except (OSError, UnicodeDecodeError):
+            return {}
+        old = set(head.splitlines())
+        missing = sorted(n for n in index_links("\n".join(l for l in now.splitlines() if l not in old))
+                         if (top / "memory" / n).is_file() and f"memory/{n}" not in rest
+                         and not git_ok(top, "cat-file", "-e", f"HEAD:memory/{n}"))
+        if missing:
+            who = next((left[f"memory/{n}"] for n in missing if f"memory/{n}" in left), None)
+            out[index], stays = (who, missing), True
+    elif changed_paths(top, index):
+        stays = True
+    if stays:
+        for n in index_links(head):
+            p = f"memory/{n}"
+            if p in rest and not (top / p).exists():
+                out[p] = (who, ["MEMORY.md"])
+    return out
+
+
+def memory_left(w, sid, take):
+    """{path: why} of the memory paths among `take` that a commit by session sid leaves: another running
+    session's (memory_of_others), and the index with what it needs (index_holds)."""
+    paths = [p for p in take if p.startswith("memory/")]
+    theirs = memory_of_others(w, sid, paths)
+    left = {p: f"for session {s[:8]}, which wrote it and is still running (its own commit or end takes it; if "
+               f"that session is gone, yours does: `cudl commit --lab {p}`)" for p, s in theirs.items()}
+    for p, (s, names) in index_holds(w.main, paths, theirs).items():
+        what = (f"it links {', '.join(names)}, which this commit doesn't hold" if p.endswith("MEMORY.md") else
+                "the index it is linked from waits")
+        left[p] = (f"for session {s[:8]}: " if s else ": ") + what + " (the commit that takes that file takes it)"
+    return left
+
+
+def say_left(left, out=sys.stdout):
+    for p, why in sorted(left.items()):
+        print(f"memory: left {p} {why}" if why.startswith("for ") else f"memory: left {p}{why}", file=out)
 
 
 def commit_memory(w, msg=None, sid=None):
     """From a feature, commit the shared memory directory on main (not while main is busy), but what
-    another running session wrote (memory_of_others, judged under the lock on what is committed)."""
+    another running session wrote, and an index linking what the commit won't hold (memory_left,
+    judged under the lock on what is committed)."""
     if not (w.main / "memory").is_dir():
         return False
     sid, left = sid or current_session(w), {}
 
     def theirs(take):
-        left.update(memory_of_others(w, sid, take))
+        left.update(memory_left(w, sid, take))
         return left
 
-    done = commit_session_dirs(w, w.main, ["memory"], msg or f"memory: from {w.label}", leave=theirs)
+    default = f"memory: from {w.label}" + (f" (committed by session {sid[:8]})" if sid else "")
+    done = commit_session_dirs(w, w.main, ["memory"], msg or default, leave=theirs)
     say_left(left)
     return bool(done)
 
@@ -788,16 +966,82 @@ def hook_session_end(a):
     # before the memory is committed; after the idle check, so the repair never passes for the session's work
     index_memory(w)
     kids = lab_descendants(w, sid)  # its subagents' logs, wherever they are: it commits them
+    closed = {}
     for lab, f in logs:
-        close_log(lab, f, sid, kids.pop(lab.top, []), transcript)
+        mine = kids.pop(lab.top, [])
+        close_log(lab, f, sid, mine, transcript)
+        closed.setdefault(lab.top, []).extend([f, *mine])
     for top, logs_there in kids.items():
         commit_kids(Lab(top), sid, logs_there)
+        closed.setdefault(top, []).extend(logs_there)
+    mirror_kept_logs(w, sid, closed)
     if not any(lab.top == lab.main for lab, _ in logs):
         # a session that worked only in features: the shared memory it wrote is on main
         try:
             commit_memory(w, f"memory: from session {sid[:8]} ({w.label})", sid)
         except CudlError as e:
             print(f"cudl: main's memory/ is not committed: {e}", file=sys.stderr)
+
+
+def mirror_kept_logs(w, sid, closed):
+    """After `finish --keep`, a log is in main (the finish merged it) and in the kept worktree, where the
+    session goes on writing it. The logs a session's end just closed there (`closed`: {top: [logs]}, its
+    subagents' too, but not a stacked child's inherited copies) are copied to main, as they are, and
+    committed there: main's copy follows while its committed version is one the kept branch had (the
+    finish's, or an earlier copy's) and nothing in main changed it since; else it is left, with a note.
+    Closed once, copied as is: a later finish of the kept feature merges the same text."""
+    todo = []
+    for top, logs in closed.items():
+        lab = Lab(top)
+        if not lab.feature or not feature_finished(w, lab.feature):
+            continue
+        if busy(lab.top):
+            continue  # its end committed nothing there: a log mid-merge isn't one to copy
+        for f in logs:
+            if f.is_file() and readable_frontmatter(f).get("feature") == lab.label \
+                    and not changed_paths(lab.top, str(f.relative_to(lab.top))):  # copied once committed there
+                todo.append((lab, f))
+    if not todo:
+        return
+    notes = []
+    with lab_lock(w):
+        if busy(w.main):
+            print(f"cudl: the main lab has {busy(w.main)} in progress; main's copies of the logs in "
+                  f"{', '.join(sorted({lab.label for lab, _ in todo}))} are not updated", file=sys.stderr)
+            return
+        take, copied = [], set()
+        for lab, f in todo:
+            rel = str(f.relative_to(lab.top))
+            copy = w.main / rel
+            committed = git(w.main, "rev-parse", "-q", "--verify", f"HEAD:{rel}", check=False)
+            if not copy.is_file() or not committed:
+                continue  # no finish brought it to main: a later finish does
+            history = git(w.main, "log", "--raw", "--no-abbrev", "--no-renames", "--format=",
+                          f"refs/heads/feat/{lab.feature}", "--", rel, check=False)
+            versions = {x for line in history.splitlines() for x in line.split()[2:4]}
+            if changed_paths(w.main, rel) or committed not in versions:
+                if copy.read_text() != f.read_text():
+                    notes.append(f"main's copy of {rel} was changed since {lab.feature} was finished with --keep, "
+                                 f"so the session's end left it as it is; the kept worktree's is newer (compare: "
+                                 f"diff {copy} {f})")
+                continue
+            if copy.read_text() != f.read_text():
+                copy.write_text(f.read_text())
+                take.append(rel)
+                copied.add(lab.label)
+        if take:
+            states = select_paths(w.main, take)[2]
+            try:
+                commit_with_index(w.main, take, states, f"journal: session {sid[:8]} (its logs in kept "
+                                  f"{', '.join(sorted(copied))})")
+            except CudlError as e:
+                # put main's copies back as committed: the next end copies them again
+                run(GIT + ["--literal-pathspecs", "checkout", "-q", "HEAD", "--", *take], w.main, check=False)
+                run(GIT + ["--literal-pathspecs", "checkout", "-q", "HEAD", "--", INDEX], w.main, check=False)
+                print(f"cudl: main's copies of {', '.join(take)} not updated ({one_line(str(e), 200)}); the next "
+                      f"session end tries again", file=sys.stderr)
+    for n in notes:  # seen at the next session start: nobody reads an end's output
+        add_notice(w, n)
 
 
 def pins_to_record(w):
@@ -872,7 +1116,7 @@ def close_log(w, sf, sid, kids=(), transcript=None):
         take, split, states = select_paths(w.top, paths)
         if split:
             print(f"cudl: left alone, staged and then changed again: {', '.join(split[:5])}", file=sys.stderr)
-        theirs = memory_of_others(w, sid, [p for p in take if p.startswith("memory/")]) if w.top == w.main else {}
+        theirs = memory_left(w, sid, take) if w.top == w.main else {}
         say_left(theirs, sys.stderr)
         take = [p for p in take if p not in theirs]
         pins = [r for r in record if r.path in take]

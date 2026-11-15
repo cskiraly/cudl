@@ -9,6 +9,9 @@ From the labs' feedback since 0.2.0.
 
 ### New
 
+- **`cudl sync --lab-only`** takes main's lab changes (an upgrade) into a feature without merging the
+  code branches it owns: some features sit on an older base on purpose, and the merge of their code
+  can conflict. `cudl upgrade` now suggests it for the features made before.
 - **`--exclude` for `split` and `import-sessions`**: leave out another line of work sharing the repo
   (its notes directory, its worktree's sessions). A split branch with nothing left once excluded is
   named rather than imported empty.
@@ -32,8 +35,26 @@ From the labs' feedback since 0.2.0.
   reason, instead of failing at its commit with "nothing added to commit". And with commit signing on,
   sync checks that signing works before it writes anything: a dead agent socket stopped it partway,
   reported as a merge conflict.
+- `sync` rehearses its code merges before it writes anything: one that would conflict after another
+  went through, or an untracked file where the lab merge adds one, refuses up front and names the
+  files, instead of leaving the sync half done.
 - `split --dry-run` reports while the lab has uncommitted changes (a running session's new log), and
   `split` takes `--trailer` for its two lab commits.
+- `commit` took other sessions' work under its own name (four labs' feedback):
+  - a memory file another running session wrote with a shell command (`cat > memory/x.md`), or
+    through a subagent or a Codex it started: these count as that session's, as its file tools did;
+  - `memory/MEMORY.md` with another session's line for a file it left: the index now waits with the
+    file it links, so the committed index never points at a missing file;
+  - every untracked session log in the worktree, a running session's too: a session's whole commit
+    takes its own logs and its subagents', and leaves the others' for their sessions.
+  The memory commit on main names the session that made it.
+- `finish` (stark-mempool-lab's feedback):
+  - a lab merge that conflicts only on the pin of a repo the feature owns, whose feature side already
+    holds main's, no longer stops with "run `cudl sync` first": the finish's code merge records it;
+  - after `finish --keep`, a session's end brings main's copy of its log (and its subagents') in step
+    with the kept worktree's, where the session went on writing it;
+  - `finish --stack <top> --keep` says what to run instead (`finish <bottom> --keep`, then
+    `finish --stack <top>`).
 - `feedback`: an entry whose commit fails is taken out again, so the rerun records it once, not twice;
   it is written under the lab's lock, so another session's commit can't take it in first.
 

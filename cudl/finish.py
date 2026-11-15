@@ -14,7 +14,7 @@ from pathlib import Path
 
 from cudl.core import (
     CudlError, GIT, TRAILERS, busy, changed_paths, code_strays, common_dir, conflicted, git, git_ok, has_staged,
-    head_branch, head_sha, is_ancestor, is_checkout, lab_lock, mib, pinned, pinned_head, porcelain, run,
+    head_branch, head_sha, index_pins, is_ancestor, is_checkout, lab_lock, mib, pinned, pinned_head, porcelain, run,
     short, split_path, stale_pin, trailed, tree,
 )
 from cudl.lab import Lab, base_of, base_problem, keep_pins, keep_since, pins_in
@@ -32,7 +32,7 @@ from cudl.sessions import (
     hook_input, hook_target, lab_descendants, open_sessions, session_home,
 )
 from cudl.features import (
-    check_clean, clean_problems, record_moved_pins, resolve_generated, sync_feature, take_repo, union_blob,
+    check_clean, clean_problems, log_side, record_moved_pins, resolve_generated, sync_feature, take_repo, union_blob,
 )
 
 
@@ -214,6 +214,12 @@ def cmd_finish(a):
         if st is None:
             finish_state_file(main).unlink(missing_ok=True)  # nothing, or a plan-less leftover
         if a.stack:
+            if a.keep and not (a.feature or a.abandon):
+                if st:
+                    refuse_pending(main)
+                if not (main.main / "wt" / a.stack).is_dir():
+                    raise CudlError(f"no feature {a.stack}")
+                raise CudlError(stack_keep_advice(main, a.stack))
             if a.feature or a.abandon or a.keep:
                 raise CudlError("--stack takes the top feature alone (no other feature, --abandon or --keep)")
             return finish_stack(main, a.stack, a.no_ff, st)
@@ -243,6 +249,22 @@ def cmd_finish(a):
                                              + (" --keep" if a.keep else "")),
                     "stack": None, "current": None}
         finish_feature(main, feat, a.no_ff, a.keep, st, claim=fresh)
+
+
+def stack_keep_advice(main, top):
+    """What to run instead of `finish --stack <top> --keep`: a stack finish removes each level as it goes."""
+    chain = stack_chain(main, top) if feature_live(main, top) else [top]
+    # a bottom whose own parent is finished (kept, say) syncs before it can finish
+    first = [f"`cudl sync -f {chain[0]}`"] if parent_state(main, chain[0]) not in (None, "live") else []
+    bottom = ", ".join(first + [f"`cudl finish {chain[0]} --keep`"])
+    if len(chain) < 2:
+        return f"--stack takes no --keep; to keep {top}'s worktree: {bottom}"
+    steps = [bottom]
+    for f in chain[1:]:
+        steps += [f"`cudl sync -f {f}`", f"`cudl finish {f}" + (" --keep`" if f != top else "`")]
+    return (f"--stack takes no --keep: a stack finish removes each level as it goes. To keep {chain[0]}'s "
+            f"worktree: {bottom}, then `cudl finish --stack {top}` (it syncs each level first). To keep "
+            f"others too, one level at a time, bottom first: {', '.join(steps)} (--keep on each you want kept)")
 
 
 def with_trailers(command):
@@ -452,6 +474,19 @@ def merge_code(src, name, c, feat, no_ff):
     return True
 
 
+def held_pins(m, cur):
+    """The conflicted pins of the lab merge that the finish's own code merges settle: a repo the
+    finish merges, whose feature side (stage 3) holds main's (stage 2). Its code merge records the
+    merged base, checked to hold the feature's tip. (Git resolves such a pin itself unless the merge
+    base's pin is an ancestor of neither side: a moved or rewritten one.)"""
+    out = set()
+    for c in cur["code"].values():
+        stages = index_pins(m, c["path"])
+        if {"2", "3"} <= set(stages) and is_ancestor(m / c["path"], stages["2"], stages["3"]):
+            out.add(c["path"])
+    return out
+
+
 def merge_finish(main, cur):
     """Merge what plan_finish recorded: the lab tip into main, the code tips into their bases, one
     commit. Safe to rerun: what's merged already is left as it is; what's pending is checked to be
@@ -476,8 +511,10 @@ def merge_finish(main, cur):
         if not mh and not is_ancestor(m, tip, "HEAD"):
             p = run(GIT + ["merge", "--no-ff", "--no-commit", tip], m, check=False)
             if p.returncode != 0:
-                remaining = resolve_generated(m, conflicted(m), main.repos(), gitlinks=False)
-                remaining += [c for c in conflicted(m) if c not in remaining]
+                held = held_pins(m, cur)  # the code merge below records these pins
+                remaining = resolve_generated(m, [c for c in conflicted(m) if c not in held], main.repos(),
+                                              gitlinks=False)
+                remaining += [c for c in conflicted(m) if c not in remaining and c not in held]
                 if remaining or "CONFLICT" not in p.stdout + p.stderr:
                     run(GIT + ["merge", "--abort"], m, check=False)
                     detail = ", ".join(remaining) or (p.stderr.strip() or p.stdout.strip())
@@ -521,6 +558,10 @@ def merge_finish(main, cur):
         union = union_blob(m, out[1:], "journal.md")
         if union and run(GIT + ["rev-parse", "-q", "--verify", ":journal.md"], m, check=False).stdout.strip() == union[1]:
             allowed.add("journal.md")
+        for path in {e.partition("\t")[2] for e in out[1:]}:  # a session log resolved to its newer side
+            side = log_side(m, out[1:], path, "HEAD", tip)
+            if side and run(GIT + ["rev-parse", "-q", "--verify", f":{path}"], m, check=False).stdout.strip() == side[1]:
+                allowed.add(path)
         unexpected = sorted(set(git(m, "diff-index", "--cached", "--name-only", expected[0]).splitlines()) - allowed) \
             if expected else ["(the merge can't be recomputed)"]
         if unexpected:

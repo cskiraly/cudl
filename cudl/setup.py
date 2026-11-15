@@ -219,7 +219,9 @@ def cmd_upgrade(a):
               f"  git add -A -- {q} && git commit -m 'cudl: upgrade' -- {q}")
     else:
         print("nothing to commit: they are as the lab last committed them")
-    print("features made earlier get the upgrade with `cudl sync` in each feature")
+    print("features made earlier get the upgrade with `cudl sync --lab-only -f <feature>`, which leaves the code "
+          "branches they own as they are (a plain `cudl sync` also merges each one's base into them); a stack "
+          "bottom first, since a child follows its parent's lab")
     if ".codex/hooks.json" in changed:
         print("codex: re-trust the changed hooks in /hooks")
 

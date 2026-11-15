@@ -1179,6 +1179,292 @@ class TestSessions(CudlTest):
         self.assertIn("memory/old.md", self.git(self.w, "ls-tree", "-r", "--name-only", "HEAD", "memory"))
         self.assertNotIn("memory/new.md", self.git(self.w, "ls-tree", "-r", "--name-only", "HEAD", "memory"))
 
+    # --- the labs' feedback, November: whose work `commit` takes ---
+
+    def ran(self, transcript, command, agent="claude"):
+        """A record of the session running a shell command: Claude Code's Bash tool, or Codex's exec
+        tool, whose input is a script calling exec_command."""
+        rec = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": command}}]}} if agent == "claude" else \
+            {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "input":
+                                                  f"const r = await tools.exec_command({{cmd:{json.dumps(command)},"
+                                                  "max_output_tokens:500});\nr.then(x => x);\n"}}
+        with open(transcript, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+    def codex_transcript(self, sid):
+        t = self.root / ".codex/sessions/2026/11/15" / f"rollout-2026-11-15T00-00-00-{sid}.jsonl"
+        t.parent.mkdir(parents=True, exist_ok=True)
+        t.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid, "cwd": str(self.w)}}) + "\n")
+        return t
+
+    def memory_file(self, name):
+        m = self.w / f"memory/{name}.md"
+        m.write_text(f"---\nname: {name}\n---\n{name}\n")
+        return m
+
+    def test_a_memory_written_by_a_shell_command_is_its_writer_s(self):
+        """A running session that wrote a memory file with a shell command (`cat > … <<EOF`, a Codex
+        exec_command): another session's `commit -f` leaves it, as it leaves a file tool's write
+        (eip-8077-lab's feedback, 11-13: the file came in as `memory: from <feature>`)."""
+        a, b = "a1b1c1d1-0000-4000-8000-000000000001", "b1b1c1d1-0000-4000-8000-000000000002"
+        c = "c1b1c1d1-0000-4000-8000-000000000003"
+        self.exchange(a)
+        tb, tc = self.exchange(b), self.codex_transcript(c)
+        self.start(a, CLAUDE_CODE_SESSION_ID=a)
+        self.start(b, CLAUDE_CODE_SESSION_ID=b)
+        self.start(c, agent="codex", CODEX_THREAD_ID=c)
+        self.cudl("new", "f1", env={"CLAUDE_CODE_SESSION_ID": a})
+        for n in ("x", "y", "q", "z"):
+            self.memory_file(n)
+        self.ran(tb, f"cd {self.w} && cat > {self.w}/memory/x.md <<'EOF'\n---\nname: x\n---\nx\nEOF")
+        self.ran(tc, "printf 'y\\n' >> memory/y.md", agent="codex")
+        self.ran(tc, f"cat > \"{self.w}/memory/q.md\" <<'EOF'\nq\nEOF", agent="codex")  # quoted, in Codex's script
+        (self.w / "wt/f1/notes/n.md").write_text("n\n")
+        out = self.cudl("commit", "-f", "f1", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a}).stdout
+        self.assertIn(f"left memory/x.md for session {b[:8]}", out)
+        self.assertIn(f"left memory/y.md for session {c[:8]}", out)
+        self.assertIn(f"left memory/q.md for session {c[:8]}", out)
+        self.assertEqual(self.git(self.w, "show", "--name-only", "--format=", "HEAD").split(), ["memory/z.md"])
+
+    def test_the_shell_forms_agents_write_memory_with(self):
+        """The forms the labs' transcripts show (the code review): `sed -i`, `perl -pi`, `tee -a`, `rm` of
+        several, `mv` (both names), `cp` with a redirect after it, `cp` into the directory, Python through
+        a variable (`open(p, "w")`, `p.write_text`); a copy out with `cp -t` is a read."""
+        a, b = "a9b9c9d9-0000-4000-8000-000000000001", "b9b9c9d9-0000-4000-8000-000000000002"
+        ta, tb = self.exchange(a), self.exchange(b)
+        self.start(a, CLAUDE_CODE_SESSION_ID=a)
+        self.start(b, CLAUDE_CODE_SESSION_ID=b)
+        names = ["s1", "s2", "p1", "t1", "r1", "r2", "m1", "m2", "c1", "c2", "v1", "v2", "keep"]
+        for n in names:
+            self.memory_file(n)
+        self.cudl("commit", "-m", "the memories")
+        for n in names:
+            with open(self.w / f"memory/{n}.md", "a") as f:
+                f.write("changed\n")
+        m = f"{self.w}/memory"
+        for cmd in (f"sed -i 's/a/b/' memory/s1.md", f"sed -i.bak -e 's/a/b/' {m}/s2.md",
+                    "perl -pi -e 's/a/b/' memory/p1.md", "echo x | tee -a memory/t1.md >/dev/null",
+                    "rm memory/r1.md memory/r2.md; true", f"mv {m}/m1.md {m}/m2.md",
+                    f"cp /tmp/x memory/c1.md 2>/dev/null", f"cp /tmp/c2.md {m}/",
+                    f"python3 - <<'EOF'\np = '{m}/v1.md'\ns = open(p).read()\nopen(p, 'w').write(s)\nEOF",
+                    "python3 - <<'EOF'\nimport pathlib\nq = pathlib.Path('memory/v2.md')\nq.write_text('x')\nEOF"):
+            self.ran(tb, cmd)
+        self.ran(ta, "cp -t scratch/ memory/s1.md")  # a only copied it out
+        out = self.cudl("commit", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a}).stdout
+        for n in names[:-1]:
+            self.assertIn(f"left memory/{n}.md for session {b[:8]}", out)
+        self.assertEqual(self.git(self.w, "show", "--name-only", "--format=", "HEAD").split(), ["memory/keep.md"])
+
+    def test_a_shell_command_that_only_reads_a_memory_doesn_t_hold_it(self):
+        """A command that names the file without writing it (`git diff`, `cat`, a copy of it elsewhere, a
+        redirect or `tee` into another file, a Codex script's arrow function) doesn't count: a reader
+        holds nothing back, and the committer's reads don't make another session's file its own
+        (Codex's plan review)."""
+        a, b = "a2b2c2d2-0000-4000-8000-000000000001", "b2b2c2d2-0000-4000-8000-000000000002"
+        c = "c2b2c2d2-0000-4000-8000-000000000003"
+        ta = self.exchange(a)
+        tb, tc = self.exchange(b), self.codex_transcript(c)
+        self.start(a, CLAUDE_CODE_SESSION_ID=a)
+        self.start(b, CLAUDE_CODE_SESSION_ID=b)
+        self.start(c, agent="codex", CODEX_THREAD_ID=c)
+        self.cudl("new", "f1", env={"CLAUDE_CODE_SESSION_ID": a})
+        self.memory_file("x"), self.memory_file("w")
+        self.ran(tb, f"cat > {self.w}/memory/x.md <<'EOF'\nx\nEOF")  # b's
+        self.ran(ta, f"cp memory/x.md scratch/x.md; cat {self.w}/memory/x.md > scratch/out; "
+                     f"git diff memory/x.md | tee scratch/review")  # a only read it
+        self.ran(tb, f"git -C {self.w} diff memory/w.md 2>&1; cat memory/w.md >/dev/null; cp memory/w.md /tmp/w")
+        self.ran(tc, "grep -n name memory/w.md")
+        (self.w / "wt/f1/notes/n.md").write_text("n\n")
+        out = self.cudl("commit", "-f", "f1", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a}).stdout
+        self.assertIn(f"left memory/x.md for session {b[:8]}", out)
+        self.assertNotIn("left memory/w.md", out)
+        self.assertIn("memory/w.md", self.git(self.w, "ls-files", "memory"))
+
+    def test_a_subagent_s_memory_write_is_its_session_s(self):
+        """Claude Code keeps a subagent's transcript beside its session's (`<id>/subagents/`): what the
+        subagent wrote is the running session's, though its own transcript doesn't show it."""
+        a, b = "a3b3c3d3-0000-4000-8000-000000000001", "b3b3c3d3-0000-4000-8000-000000000002"
+        self.exchange(a)
+        tb = self.exchange(b)
+        self.start(a, CLAUDE_CODE_SESSION_ID=a)
+        self.start(b, CLAUDE_CODE_SESSION_ID=b)
+        self.cudl("new", "f1", env={"CLAUDE_CODE_SESSION_ID": a})
+        sub = tb.with_suffix("") / "subagents" / "agent-a1.jsonl"
+        sub.parent.mkdir(parents=True)
+        self.wrote(sub, self.memory_file("x"))
+        # a Codex b started, with a log of its own (`parent: b`) and its own transcript
+        k = "c3b3c3d3-0000-4000-8000-000000000003"
+        tk = self.codex_transcript(k)
+        self.start(k, agent="codex", CODEX_THREAD_ID=k, CUDL_SESSION_ID=b)
+        self.assertEqual(self.logged(k).get("parent"), b)
+        self.wrote(tk, self.memory_file("y"), "codex")
+        (self.w / "wt/f1/notes/n.md").write_text("n\n")
+        out = self.cudl("commit", "-f", "f1", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a}).stdout
+        self.assertIn(f"left memory/x.md for session {b[:8]}", out)
+        self.assertIn(f"left memory/y.md for session {b[:8]}", out)
+        self.assertFalse({"memory/x.md", "memory/y.md"} & set(self.git(self.w, "ls-files", "memory").split()))
+
+    def test_the_memory_index_goes_with_a_file_it_links(self):
+        """Another running session's new memory file is left; `MEMORY.md`, which both sessions wrote, is
+        left with it while it holds that file's new line: the committed index never points at a file the
+        commit doesn't hold (stark-mempool-lab's feedback, 10-29). Without such a line it is committed."""
+        a, b = "a4b4c4d4-0000-4000-8000-000000000001", "b4b4c4d4-0000-4000-8000-000000000002"
+        ta, tb = self.exchange(a), self.exchange(b)
+        self.start(a, CLAUDE_CODE_SESSION_ID=a)
+        self.start(b, CLAUDE_CODE_SESSION_ID=b)
+        self.cudl("new", "f1", env={"CLAUDE_CODE_SESSION_ID": a})
+        index = self.w / "memory/MEMORY.md"
+        self.wrote(ta, self.memory_file("mine"))
+        self.wrote(ta, index)
+        self.wrote(tb, self.memory_file("theirs"))
+        self.wrote(tb, index)
+        with open(index, "a") as f:
+            f.write("- [mine](mine.md) — a's\n- [theirs](theirs.md) — b's\n"
+                    "- [elsewhere](../notes/n.md), [a part](mine.md#part), [gone](nowhere.md)\n")
+        (self.w / "wt/f1/notes/n.md").write_text("n\n")
+        out = self.cudl("commit", "-f", "f1", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a}).stdout
+        self.assertIn(f"left memory/MEMORY.md for session {b[:8]}", out)
+        self.assertEqual(self.git(self.w, "show", "--name-only", "--format=", "HEAD").split(), ["memory/mine.md"])
+        # once b's file is in, the index goes with whoever commits
+        self.git(self.w, "add", "memory/theirs.md")
+        self.git(self.w, "commit", "-q", "-m", "b's memory", "--", "memory/theirs.md")
+        (self.w / "wt/f1/notes/n2.md").write_text("n\n")
+        self.cudl("commit", "-f", "f1", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a})
+        self.assertIn("theirs.md", self.git(self.w, "show", "HEAD:memory/MEMORY.md"))
+        # a deletes a memory the committed index links while b's new file holds the index back: the deletion
+        # waits with it (Codex's plan review); and b's new file staged, then changed again, holds it too
+        (self.w / "memory/mine.md").unlink()
+        index.write_text(index.read_text().replace("- [mine](mine.md) — a's\n", ""))
+        self.wrote(tb, self.memory_file("later"))
+        self.git(self.w, "add", "memory/later.md")
+        with open(self.w / "memory/later.md", "a") as f:
+            f.write("changed again\n")
+        with open(index, "a") as f:
+            f.write("- [later](later.md) — b's\n")
+        (self.w / "wt/f1/notes/n3.md").write_text("n\n")
+        out = self.cudl("commit", "-f", "f1", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a}).stdout
+        self.assertIn("left memory/MEMORY.md", out)
+        self.assertIn("memory/mine.md", self.git(self.w, "ls-tree", "-r", "--name-only", "HEAD", "memory"))
+        self.assertNotIn("later.md", self.git(self.w, "show", "HEAD:memory/MEMORY.md"))
+
+    def test_the_memory_commit_names_its_session(self):
+        """`commit -f`'s memory commit on main says which session committed it, not only the feature (two
+        labs' feedback; it names the committer: what it holds may be another's, Codex's plan review)."""
+        a = "a5b5c5d5-0000-4000-8000-000000000001"
+        self.exchange(a)
+        self.start(a, CLAUDE_CODE_SESSION_ID=a)
+        self.cudl("new", "f1", env={"CLAUDE_CODE_SESSION_ID": a})
+        self.memory_file("x")
+        (self.w / "wt/f1/notes/n.md").write_text("n\n")
+        self.cudl("commit", "-f", "f1", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a})
+        self.assertEqual(self.git(self.w, "log", "-1", "--format=%s"),
+                         f"memory: from f1 (committed by session {a[:8]})")
+
+    def end_without_commit(self, log):
+        """A log whose session ended but whose end couldn't commit it (signing failed, say): `ended:`, and no
+        `running_since:` (the end drops it before its commit)."""
+        text = "".join(l for l in log.read_text().splitlines(keepends=True) if not l.startswith("running_since:"))
+        log.write_text(text.replace("\nstarted:", "\nended: 2026-11-15T00:00:00+01:00\nstarted:", 1))
+
+    def test_a_session_s_commit_takes_only_its_own_logs(self):
+        """A session's whole `cudl commit` takes its own logs and its subagents', and those of sessions that
+        ended (`ended:`, whose ends couldn't commit them: main has no sync to take them, the code review);
+        every other session's changed log is that session's, staged or not (its own commit or end takes
+        it; your commit from a shell takes all), and the index lists exactly the logs the commit holds
+        (segmentation-lab's feedback, 10-25: a running session's log under the committer's message;
+        Codex's plan review)."""
+        a, s, b = "a6b6c6d6-0000-4000-8000-000000000001", "56b6c6d6-0000-4000-8000-000000000002", \
+            "b6b6c6d6-0000-4000-8000-000000000003"
+        bs, e = "b7b6c6d6-0000-4000-8000-000000000004", "e6b6c6d6-0000-4000-8000-000000000005"
+        t = "f6b6c6d6-0000-4000-8000-000000000006"
+        for x in (a, s, b, bs, e, t):
+            self.exchange(x)
+        self.cudl("new", "f1")
+        f = self.w / "wt/f1"
+        self.start(t, f, CLAUDE_CODE_SESSION_ID=t)  # a session whose log is committed, then changes
+        self.cudl("commit", "-f", "f1", "-m", "t's log")
+        tlog = next((f / "journal/sessions").glob(f"*-{t[:8]}.md"))
+        tlog.write_text("".join("goal: t's goal, not yet committed\n" if l.startswith("goal:") else l
+                                for l in tlog.read_text().splitlines(keepends=True)))
+        self.start(a, f, CLAUDE_CODE_SESSION_ID=a)
+        self.start(s, f, CLAUDE_CODE_SESSION_ID=s, CUDL_SESSION_ID=a)  # a's subagent
+        self.start(b, f, CLAUDE_CODE_SESSION_ID=b)
+        self.git(f, "add", next((f / "journal/sessions").glob(f"*-{b[:8]}.md")))  # staged by an end that failed
+        self.start(bs, f, CLAUDE_CODE_SESSION_ID=bs, CUDL_SESSION_ID=b)  # b's subagent, done
+        self.end_without_commit(next((f / "journal/sessions").glob(f"*-{bs[:8]}.md")))
+        self.start(e, f, CLAUDE_CODE_SESSION_ID=e)
+        self.end_without_commit(next((f / "journal/sessions").glob(f"*-{e[:8]}.md")))
+        (f / "notes/n.md").write_text("n\n")
+        out = self.cudl("commit", "-f", "f1", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a}).stdout
+        committed = self.git(f, "show", "--name-only", "--format=", "HEAD").split()
+        index = self.git(f, "show", "HEAD:journal/INDEX.md")
+        for x in (a, s, bs, e):  # its own, and those of sessions that ended (their ends couldn't commit them)
+            self.assertTrue(any(x[:8] in p for p in committed), x)
+        for x in (b, t):
+            self.assertFalse(any(x[:8] in p for p in committed), x)
+        self.assertNotIn(b[:8], index)
+        self.assertNotIn("t's goal", index)  # its committed version's
+        self.assertIn(t[:8], index)
+        self.assertIn("2 other sessions' logs", out)
+        self.assertIn("notes/n.md", committed)
+        self.assertIn("goal: t's goal", tlog.read_text())
+        # your own commit, from a shell, takes them all
+        (f / "notes/n2.md").write_text("n\n")
+        self.cudl("commit", "-f", "f1", "-m", "more notes")
+        self.assertIn(b[:8], self.git(f, "ls-files", "journal/sessions"))
+
+    def test_main_s_commit_waits_for_a_rename_and_an_index_it_doesn_t_take(self):
+        """In main: another session renamed a memory (`mv`) and fixed its index line; a whole commit leaves
+        both names and the index (git's rename pairing hid the old name, the code review). And a deletion
+        this session made of a memory the index links waits while the index is another session's."""
+        a, b = "aab9c9d9-0000-4000-8000-000000000001", "bab9c9d9-0000-4000-8000-000000000002"
+        ta, tb = self.exchange(a), self.exchange(b)
+        self.start(a, CLAUDE_CODE_SESSION_ID=a)
+        self.start(b, CLAUDE_CODE_SESSION_ID=b)
+        index = self.w / "memory/MEMORY.md"
+        for n in ("old", "mine"):
+            self.memory_file(n)
+        index.write_text("- [old](old.md)\n- [mine](mine.md)\n")
+        self.cudl("commit", "-m", "memories")
+        (self.w / "memory/old.md").rename(self.w / "memory/new.md")
+        index.write_text("- [new](new.md)\n- [mine](mine.md)\n")
+        self.ran(tb, f"mv {self.w}/memory/old.md {self.w}/memory/new.md")
+        self.wrote(tb, index)
+        (self.w / "memory/mine.md").unlink()
+        self.ran(ta, f"rm {self.w}/memory/mine.md")
+        (self.w / "notes/n.md").write_text("n\n")
+        self.cudl("commit", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a})
+        head = self.git(self.w, "ls-tree", "-r", "--name-only", "HEAD", "memory").split()
+        self.assertIn("memory/old.md", head)
+        self.assertIn("memory/mine.md", head)
+        self.assertNotIn("memory/new.md", head)
+        self.assertIn("notes/n.md", self.git(self.w, "show", "--name-only", "--format=", "HEAD").split())
+
+    def test_main_s_commit_takes_an_ended_session_s_log(self):
+        """In main a session's commit takes the log of a session that ended, whose end couldn't commit it:
+        main has no sync, and finish's checkpoint takes tracked files only (the code review)."""
+        a, e = "acb9c9d9-0000-4000-8000-000000000001", "ecb9c9d9-0000-4000-8000-000000000002"
+        self.exchange(a), self.exchange(e)
+        self.start(a, CLAUDE_CODE_SESSION_ID=a)
+        self.start(e, CLAUDE_CODE_SESSION_ID=e)
+        self.end_without_commit(next((self.w / "journal/sessions").glob(f"*-{e[:8]}.md")))
+        (self.w / "notes/n.md").write_text("n\n")
+        self.cudl("commit", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a})
+        self.assertIn(e[:8], self.git(self.w, "ls-files", "journal/sessions"))
+
+    def test_main_s_commit_leaves_the_log_of_a_session_running_there(self):
+        """The same in the main lab."""
+        a, b = "a8b6c6d6-0000-4000-8000-000000000001", "b8b6c6d6-0000-4000-8000-000000000002"
+        self.exchange(a), self.exchange(b)
+        self.start(a, CLAUDE_CODE_SESSION_ID=a)
+        self.start(b, CLAUDE_CODE_SESSION_ID=b)
+        (self.w / "notes/n.md").write_text("n\n")
+        self.cudl("commit", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a})
+        tracked = self.git(self.w, "ls-files", "journal/sessions")
+        self.assertIn(a[:8], tracked)
+        self.assertNotIn(b[:8], tracked)
+
 
 if __name__ == "__main__":
     unittest.main()

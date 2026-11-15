@@ -587,6 +587,7 @@ class TestLab(CudlTest):
         pin, alpha = self.pin(self.w, "code/alpha"), self.head(a)
 
         out = self.cudl("upgrade").stdout
+        self.assertIn("cudl sync --lab-only", out)  # features take it without a merge of their code
         lines = [l.strip() for l in out.splitlines() if l.strip().startswith("git add")]
         self.assertEqual(len(lines), 1, out)
         self.sh("sh", "-c", lines[0])

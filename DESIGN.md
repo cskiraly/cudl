@@ -404,6 +404,60 @@ destructive, clean worktrees before removal, and a main lab with no pending chan
     the lab lock on exactly what is committed, and a whole commit in main unstages what it leaves. A
     commit without a session, the user's from a shell, takes everything: a session that crashed never
     ends, and what it wrote would wait for good.
+  - **Whose work `commit` takes, again** (four labs' feedback, October and November). Three ways the
+    rule above still took another session's work, and one it never covered:
+    - A shell command's write counts (eip-8077-lab: `cat > …/memory/x.md <<'EOF'` in a running
+      session, committed by another as `memory: from <feature>`). What counts is what the command
+      writes, not what it mentions: the target of a redirect (`>`, `>>`, `2>`, `&>`); every operand of
+      `tee`, `sed -i`, `perl -i`, `rm`, and `mv` (both names); the last operand of `cp` or `install`, or
+      the files a copy into the directory itself lands as (a `cp -t` elsewhere is a read); Python's
+      `open(…, 'w'|'a'|'x')` or `.write_text(` on the path or on a name it was given to (`p = '…'`,
+      the labs' commonest shell edit of a memory). Each simple command is split into words as the
+      shell would. A read (`cat`, `git diff`, a copy of it elsewhere, a redirect into another file)
+      counts for nobody, so the committer looking at a peer's file doesn't make it its own. The path is
+      main's memory directory spelled out, or `memory/<name>` from the lab's top; Codex's shell calls
+      are its `exec` scripts (their JavaScript strings unescaped) and the older `exec_command`,
+      `shell`.
+    - A session's writes include its Claude Code subagents' (`<transcript>/subagents/*.jsonl`, which
+      its own transcript doesn't show) and those of the sessions it started with logs of their own (a
+      Codex it ran: `parent:`), on both sides.
+    - `memory/MEMORY.md` goes in only when every memory file its new lines link (one that is there:
+      a dangling name, a `#part`, a link out of `memory/` don't count) is in HEAD or added by the same
+      commit (stark-mempool-lab: the index went in with another session's line, the file it linked was
+      left). Otherwise it waits; and while it waits with a change this commit doesn't take (that one,
+      another session's, or one staged and changed again), so do the deletions of files HEAD's index
+      links: the committed index never points at a file its commit lacks. A line the committer added
+      for its own file waits with it meanwhile.
+    - Session logs (segmentation-lab: a wrap took 21 other sessions' logs, a running one's among
+      them). A session's whole `cudl commit` takes its own logs and its descendants' (`parent:`), and
+      those of sessions that ended (`ended:`, no `running_since:`: an end that couldn't commit, which
+      in main no sync would take), and leaves every other session's changed log, staged ones unstaged,
+      saying whose; the index it commits lists exactly the logs the commit holds, a withheld log as
+      HEAD has it (staged paths read without git's rename pairing). Sync and finish also take linked
+      logs of sessions working from elsewhere, which a removal would strand; a commit without a session
+      takes all. During a lab merge only untracked logs are left: a log the merge brings is staged,
+      never untracked.
+    - The memory commit says `memory: from <feature> (committed by session <id8>)`: the committer,
+      since what it holds can still be anybody's (an ended session's leftovers, a write no transcript
+      shows).
+  - **finish's loose ends** (stark-mempool-lab, November):
+    - A lab merge conflicting only on pins of repos the finish merges, whose feature side (stage 3)
+      holds main's (stage 2), goes on: the code merge after it records the merged base, checked to hold
+      the feature's tip. Git resolves such a pin itself unless the merge base's pin is an ancestor of
+      neither side (a moved or rewritten pin); any other conflicted pin still stops the finish.
+    - After `finish --keep`, a session's log is in main and in the kept worktree, where the session
+      goes on writing it (its context names that copy). Its end closes the worktree's copy, as before,
+      and gives main's copy the same text (its subagents' logs too), committed in main, while main's
+      committed copy is a version the kept branch had (the finish's, or an earlier copy's) and has no
+      uncommitted change, and the log is committed in a kept worktree with no merge in progress;
+      otherwise main's stays (with a notice when it was edited there). Closed once and copied as is: a
+      later finish of the kept feature merges identical text. When the two copies differ again (the
+      session resumed there and committed its log), a sync or finish takes the newer side of a
+      conflicted session log: the side whose history had the other's version (`log_side`); a log
+      edited in both places still conflicts. A copy whose commit fails is put back, for the next end.
+    - `finish --stack` takes no `--keep`; the refusal says what works: `finish <bottom> --keep`, then
+      `finish --stack <top>`, which syncs each level first (a level above a finished one can't finish
+      before it syncs).
   - **`new` checks signing first** (a dangling commit of the empty tree, as `split` does): its start
     commit comes after the worktrees and branches. The probe gives up after 30 s
     (`CUDL_SIGNING_PROBE_TIMEOUT`), signer and all: a forwarded SSH agent whose connection went away
@@ -476,6 +530,27 @@ building changed most of the details below.
   resolved up front (a parent moving meanwhile doesn't change what's recorded as taken). The lab
   merge and commit run under the lab lock. A rerun after a stopped rebase used to hit
   "unrecorded code commits"; now it records them.
+- **Merges rehearsed** (segmentation-lab, 10-25: some features sit on an older base on purpose, and a
+  conflict stopped their syncs partway, so the labs' syncs were put off). After those checks, `git
+  merge-tree` rehearses each code repo's merge in the order sync makes them (not the repos `--rebase`
+  rebases: their rebase is rehearsed already). A code merge that would conflict after another went
+  through (or after a rebase) refuses before anything moves, naming the files and the way on (merge
+  that one by hand, or `--lab-only`). The first merge to conflict with nothing merged before it stops
+  in place, as always, and so does the lab merge, the last, with its pins and index resolved: `cudl
+  commit` concludes it (an up-front refusal there sent the user to a hand merge, which is worse: the
+  code review). The lab merge is rehearsed for one thing git would refuse to start: an untracked, not
+  ignored file where it adds a path (a stray under `code/` where main adds a repo; the clean check lets
+  strays through); a tracked directory the merge replaces isn't one. Nothing moves before a refusal: no
+  ref, config, index or working file (objects are written: the signing probe's, merge-tree's). A
+  rehearsal git can't run stops the sync. `branch.<name>.mergeOptions` (`-X ours`) applies to the real
+  merge, not the rehearsal.
+- **`sync --lab-only`** takes the lab side alone: the live parent's lab, else main's, with the checkouts
+  of repos the feature doesn't own following as in any sync. The code branches it owns aren't merged,
+  and nothing about them is checked or recorded (their cleanness and signing, a rewritten parent's
+  classification, rebase metadata, the re-pointing after a finished parent): all of that waits for a
+  full sync, which reads the same state then; its closing line names each base it didn't merge (where
+  a gone parent went). An abandoned parent still needs `--reparent` first; `--rebase` and `--reparent`
+  are refused with it. `upgrade` suggests it for the features made earlier, a stack bottom first.
 - **`cudl take`** in a child keeps the parent boundary: the lab's pin (a parent commit), not the
   current HEAD, which may hold commits made on the detached pin; and a repo whose pin holds a
   finished parent's pre-rewrite commits stays stacked, so `sync --rebase` sorts it out.
@@ -1182,18 +1257,26 @@ Open:
   has counts as the feature's own and is recorded. A repo the feature owned once and has back on a
   detached checkout is treated like one it never owned (switch back to its branch). In the main lab,
   a lab merge by hand followed by `cudl commit` still records the integration checkouts as they are.
+- After `finish --keep` ("finish's loose ends"): the kept branch gets the session end's log commits
+  too (the copy the session writes); a `claude -w` Remove exit removes the kept worktree before the
+  session's end, so the last log stays on the abandoned branch and main's copy as it was; a log made
+  after the finish reaches main only with a later finish.
 - Lab commits made again ("Rewritten parents and finishing stacks"): a commit the rewrite dropped or
   changed after its last copy stays with the feature as its own, as a merge would keep it; so does a
   merge a plain rebase flattened when the feature started right on it (with what it merged), while
   one under a copy is refused (`--rebase-merges`, or a script, keeps merges and their copies); a key
   two commits share matches nothing; a feature that already merged the new copies holds both,
   unnoticed; the old lab tip is kept only in the reflog (every tree is the same, so no pin is lost).
-- Memory another running session wrote ("A helper, not a gatekeeper"): a write no transcript shows
-  (a shell command's) is anybody's, as before; a file two sessions wrote (`MEMORY.md`, typically) goes
-  with whichever commits first; a session that crashed, never ended, keeps the files it wrote out of
+- Memory another running session wrote ("A helper, not a gatekeeper", "Whose work `commit` takes,
+  again"): a write no transcript shows is anybody's, as before, and a shell command's write is read
+  from its text, so a path built otherwise (`cd memory && cat > x.md`, `Path(dir) / name`) isn't seen,
+  and a relative `memory/x.md` counts as main's whatever the command's directory; a file two sessions wrote (other than `MEMORY.md`, which follows the files it links) goes
+  with whichever commits first, and a session that once wrote a file counts as its writer for the rest
+  of its life; a session that crashed, never ended, keeps the files it wrote out of
   the other sessions' commits until the user's own commit takes them; reading the running sessions'
-  transcripts costs time on long ones (a third of a second on 240 MB), and is done only when memory
-  changed.
+  transcripts (and their subagents') costs time, under the lab lock, and is done only when memory
+  changed: about 8 s for 22 running sessions with 2 GB of transcripts, on the largest lab (Fable's
+  measurement, 2026-11-15).
 - `journal.md` at a lab merge (a lab's feedback, 2026-10-25: 2 of 15 syncs stopped on it alone):
   sync and finish resolve its content conflict as git's union of both sides, and a lab made from now
   has `journal.md merge=union` (an older lab's `.gitattributes` is the user's, which `upgrade` doesn't
