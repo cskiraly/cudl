@@ -433,6 +433,20 @@ destructive, clean worktrees before removal, and a main lab with no pending chan
     - The memory commit says `memory: from <feature> (committed by session <id8>)`: the committer,
       since what it holds can still be anybody's (an ended session's leftovers, a write no transcript
       shows).
+  - **finish's loose ends** (stark-mempool-lab, November):
+    - A lab merge conflicting only on pins of repos the finish merges, whose feature side (stage 3)
+      holds main's (stage 2), goes on: the code merge after it records the merged base, checked to hold
+      the feature's tip. Git resolves such a pin itself unless the merge base's pin is an ancestor of
+      neither side (a moved or rewritten pin); any other conflicted pin still stops the finish.
+    - After `finish --keep`, a session's log is in main and in the kept worktree, where the session
+      goes on writing it (its context names that copy). Its end closes the worktree's copy, as before,
+      and gives main's copy the same text (its subagents' logs too), committed in main, while main's
+      committed copy is a version the kept branch had (the finish's, or an earlier copy's) and has no
+      uncommitted change; otherwise main's stays, with a note. Closed once and copied as is: a later
+      finish of the kept feature merges identical text.
+    - `finish --stack` takes no `--keep`; the refusal says what works: `finish <bottom> --keep`, then
+      `finish --stack <top>`, which syncs each level first (a level above a finished one can't finish
+      before it syncs).
   - **`new` checks signing first** (a dangling commit of the empty tree, as `split` does): its start
     commit comes after the worktrees and branches. The probe gives up after 30 s
     (`CUDL_SIGNING_PROBE_TIMEOUT`), signer and all: a forwarded SSH agent whose connection went away
@@ -1201,6 +1215,10 @@ Open:
   has counts as the feature's own and is recorded. A repo the feature owned once and has back on a
   detached checkout is treated like one it never owned (switch back to its branch). In the main lab,
   a lab merge by hand followed by `cudl commit` still records the integration checkouts as they are.
+- After `finish --keep` ("finish's loose ends"): the kept branch gets the session end's log commits
+  too (the copy the session writes); a `claude -w` Remove exit removes the kept worktree before the
+  session's end, so the last log stays on the abandoned branch and main's copy as it was; a log made
+  after the finish reaches main only with a later finish.
 - Lab commits made again ("Rewritten parents and finishing stacks"): a commit the rewrite dropped or
   changed after its last copy stays with the feature as its own, as a merge would keep it; so does a
   merge a plain rebase flattened when the feature started right on it (with what it merged), while

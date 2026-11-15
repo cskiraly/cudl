@@ -33,6 +33,13 @@ From the labs' feedback since 0.2.0.
   - every untracked session log in the worktree, a running session's too: a session's whole commit
     takes its own logs and its subagents', and leaves the others' for their sessions.
   The memory commit on main names the session that made it.
+- `finish` (stark-mempool-lab's feedback):
+  - a lab merge that conflicts only on the pin of a repo the feature owns, whose feature side already
+    holds main's, no longer stops with "run `cudl sync` first": the finish's code merge records it;
+  - after `finish --keep`, a session's end brings main's copy of its log (and its subagents') in step
+    with the kept worktree's, where the session went on writing it;
+  - `finish --stack <top> --keep` says what to run instead (`finish <bottom> --keep`, then
+    `finish --stack <top>`).
 - `feedback`: an entry whose commit fails is taken out again, so the rerun records it once, not twice;
   it is written under the lab's lock, so another session's commit can't take it in first.
 

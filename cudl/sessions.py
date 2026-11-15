@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from cudl.core import (
-    CudlError, HANDOFF_LIMIT, MARKER, MEMORY_INDEX_LIMIT, RECENT_SESSIONS, busy, common_dir,
+    CudlError, HANDOFF_LIMIT, MARKER, MEMORY_INDEX_LIMIT, RECENT_SESSIONS, busy, changed_paths, common_dir,
     conflicted, git, git_ok, head_branch, head_sha, is_checkout, lab_changes, lab_lock, one_line,
     pinned, pinned_head, short, status_entries,
 )
@@ -22,7 +22,7 @@ from cudl.journal import (
     parse_frontmatter, read_frontmatter, readable_frontmatter, select_paths, session_file, sessions_dir,
     update_frontmatter,
 )
-from cudl.stack import lab_parent, parent_state
+from cudl.stack import feature_finished, lab_parent, parent_state
 
 
 def current_session(lab=None):
@@ -901,16 +901,70 @@ def hook_session_end(a):
     # before the memory is committed; after the idle check, so the repair never passes for the session's work
     index_memory(w)
     kids = lab_descendants(w, sid)  # its subagents' logs, wherever they are: it commits them
+    closed = {}
     for lab, f in logs:
-        close_log(lab, f, sid, kids.pop(lab.top, []), transcript)
+        mine = kids.pop(lab.top, [])
+        close_log(lab, f, sid, mine, transcript)
+        closed.setdefault(lab.top, []).extend([f, *mine])
     for top, logs_there in kids.items():
         commit_kids(Lab(top), sid, logs_there)
+        closed.setdefault(top, []).extend(logs_there)
+    mirror_kept_logs(w, sid, closed)
     if not any(lab.top == lab.main for lab, _ in logs):
         # a session that worked only in features: the shared memory it wrote is on main
         try:
             commit_memory(w, f"memory: from session {sid[:8]} ({w.label})", sid)
         except CudlError as e:
             print(f"cudl: main's memory/ is not committed: {e}", file=sys.stderr)
+
+
+def mirror_kept_logs(w, sid, closed):
+    """After `finish --keep`, a log is in main (the finish merged it) and in the kept worktree, where the
+    session goes on writing it. The logs a session's end just closed there (`closed`: {top: [logs]}, its
+    subagents' too, but not a stacked child's inherited copies) are copied to main, as they are, and
+    committed there: main's copy follows while its committed version is one the kept branch had (the
+    finish's, or an earlier copy's) and nothing in main changed it since; else it is left, with a note.
+    Closed once, copied as is: a later finish of the kept feature merges the same text."""
+    todo = []
+    for top, logs in closed.items():
+        lab = Lab(top)
+        if not lab.feature or not feature_finished(w, lab.feature):
+            continue
+        for f in logs:
+            if f.is_file() and readable_frontmatter(f).get("feature") == lab.label:
+                todo.append((lab, f))
+    if not todo:
+        return
+    with lab_lock(w):
+        if busy(w.main):
+            print(f"cudl: the main lab has {busy(w.main)} in progress; main's copies of the logs in "
+                  f"{', '.join(sorted({lab.label for lab, _ in todo}))} are not updated", file=sys.stderr)
+            return
+        take = []
+        for lab, f in todo:
+            rel = str(f.relative_to(lab.top))
+            copy = w.main / rel
+            committed = git(w.main, "rev-parse", "-q", "--verify", f"HEAD:{rel}", check=False)
+            if not copy.is_file() or not committed:
+                continue  # no finish brought it to main: a later finish does
+            history = git(w.main, "log", "--raw", "--no-abbrev", "--no-renames", "--format=",
+                          f"refs/heads/feat/{lab.feature}", "--", rel, check=False)
+            versions = {x for line in history.splitlines() for x in line.split()[2:4]}
+            if changed_paths(w.main, rel) or committed not in versions:
+                if copy.read_text() != f.read_text():
+                    print(f"cudl: main's copy of {rel} was changed since {lab.feature} was finished with --keep: "
+                          f"left as it is; the kept worktree's is newer (compare them: diff {copy} {f})",
+                          file=sys.stderr)
+                continue
+            if copy.read_text() != f.read_text():
+                copy.write_text(f.read_text())
+                take.append(rel)
+        if take:
+            states = select_paths(w.main, take)[2]
+            old = pinned_head(w.main)
+            if commit_with_index(w.main, take, states, f"journal: session {sid[:8]} (its logs in kept "
+                                 f"{', '.join(sorted({lab.label for lab, _ in todo}))})"):
+                keep_since(w, old)
 
 
 def pins_to_record(w):

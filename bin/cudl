@@ -2372,16 +2372,70 @@ def hook_session_end(a):
     # before the memory is committed; after the idle check, so the repair never passes for the session's work
     index_memory(w)
     kids = lab_descendants(w, sid)  # its subagents' logs, wherever they are: it commits them
+    closed = {}
     for lab, f in logs:
-        close_log(lab, f, sid, kids.pop(lab.top, []), transcript)
+        mine = kids.pop(lab.top, [])
+        close_log(lab, f, sid, mine, transcript)
+        closed.setdefault(lab.top, []).extend([f, *mine])
     for top, logs_there in kids.items():
         commit_kids(Lab(top), sid, logs_there)
+        closed.setdefault(top, []).extend(logs_there)
+    mirror_kept_logs(w, sid, closed)
     if not any(lab.top == lab.main for lab, _ in logs):
         # a session that worked only in features: the shared memory it wrote is on main
         try:
             commit_memory(w, f"memory: from session {sid[:8]} ({w.label})", sid)
         except CudlError as e:
             print(f"cudl: main's memory/ is not committed: {e}", file=sys.stderr)
+
+
+def mirror_kept_logs(w, sid, closed):
+    """After `finish --keep`, a log is in main (the finish merged it) and in the kept worktree, where the
+    session goes on writing it. The logs a session's end just closed there (`closed`: {top: [logs]}, its
+    subagents' too, but not a stacked child's inherited copies) are copied to main, as they are, and
+    committed there: main's copy follows while its committed version is one the kept branch had (the
+    finish's, or an earlier copy's) and nothing in main changed it since; else it is left, with a note.
+    Closed once, copied as is: a later finish of the kept feature merges the same text."""
+    todo = []
+    for top, logs in closed.items():
+        lab = Lab(top)
+        if not lab.feature or not feature_finished(w, lab.feature):
+            continue
+        for f in logs:
+            if f.is_file() and readable_frontmatter(f).get("feature") == lab.label:
+                todo.append((lab, f))
+    if not todo:
+        return
+    with lab_lock(w):
+        if busy(w.main):
+            print(f"cudl: the main lab has {busy(w.main)} in progress; main's copies of the logs in "
+                  f"{', '.join(sorted({lab.label for lab, _ in todo}))} are not updated", file=sys.stderr)
+            return
+        take = []
+        for lab, f in todo:
+            rel = str(f.relative_to(lab.top))
+            copy = w.main / rel
+            committed = git(w.main, "rev-parse", "-q", "--verify", f"HEAD:{rel}", check=False)
+            if not copy.is_file() or not committed:
+                continue  # no finish brought it to main: a later finish does
+            history = git(w.main, "log", "--raw", "--no-abbrev", "--no-renames", "--format=",
+                          f"refs/heads/feat/{lab.feature}", "--", rel, check=False)
+            versions = {x for line in history.splitlines() for x in line.split()[2:4]}
+            if changed_paths(w.main, rel) or committed not in versions:
+                if copy.read_text() != f.read_text():
+                    print(f"cudl: main's copy of {rel} was changed since {lab.feature} was finished with --keep: "
+                          f"left as it is; the kept worktree's is newer (compare them: diff {copy} {f})",
+                          file=sys.stderr)
+                continue
+            if copy.read_text() != f.read_text():
+                copy.write_text(f.read_text())
+                take.append(rel)
+        if take:
+            states = select_paths(w.main, take)[2]
+            old = pinned_head(w.main)
+            if commit_with_index(w.main, take, states, f"journal: session {sid[:8]} (its logs in kept "
+                                 f"{', '.join(sorted({lab.label for lab, _ in todo}))})"):
+                keep_since(w, old)
 
 
 def pins_to_record(w):
@@ -3589,6 +3643,8 @@ def cmd_finish(a):
         if st is None:
             finish_state_file(main).unlink(missing_ok=True)  # nothing, or a plan-less leftover
         if a.stack:
+            if a.keep and not (a.feature or a.abandon):
+                raise CudlError(stack_keep_advice(main, a.stack))
             if a.feature or a.abandon or a.keep:
                 raise CudlError("--stack takes the top feature alone (no other feature, --abandon or --keep)")
             return finish_stack(main, a.stack, a.no_ff, st)
@@ -3618,6 +3674,20 @@ def cmd_finish(a):
                                              + (" --keep" if a.keep else "")),
                     "stack": None, "current": None}
         finish_feature(main, feat, a.no_ff, a.keep, st, claim=fresh)
+
+
+def stack_keep_advice(main, top):
+    """What to run instead of `finish --stack <top> --keep`: a stack finish removes each level as it goes."""
+    chain = stack_chain(main, top) if feature_live(main, top) else [top]
+    if len(chain) < 2:
+        return f"--stack takes no --keep; to keep {top}'s worktree: `cudl finish {top} --keep`"
+    steps = [f"`cudl finish {chain[0]} --keep`"]
+    for f in chain[1:]:
+        steps += [f"`cudl sync -f {f}`", f"`cudl finish {f}" + (" --keep`" if f != top else "`")]
+    return (f"--stack takes no --keep: a stack finish removes each level as it goes. To keep {chain[0]}'s "
+            f"worktree: `cudl finish {chain[0]} --keep`, then `cudl finish --stack {top}` (it syncs each level "
+            f"first). To keep others too, one level at a time, bottom first: {', '.join(steps)} (--keep on "
+            f"each you want kept)")
 
 
 def with_trailers(command):
@@ -3827,6 +3897,19 @@ def merge_code(src, name, c, feat, no_ff):
     return True
 
 
+def held_pins(m, cur):
+    """The conflicted pins of the lab merge that the finish's own code merges settle: a repo the
+    finish merges, whose feature side (stage 3) holds main's (stage 2). Its code merge records the
+    merged base, checked to hold the feature's tip. (Git resolves such a pin itself unless the merge
+    base's pin is an ancestor of neither side: a moved or rewritten one.)"""
+    out = set()
+    for c in cur["code"].values():
+        stages = index_pins(m, c["path"])
+        if {"2", "3"} <= set(stages) and is_ancestor(m / c["path"], stages["2"], stages["3"]):
+            out.add(c["path"])
+    return out
+
+
 def merge_finish(main, cur):
     """Merge what plan_finish recorded: the lab tip into main, the code tips into their bases, one
     commit. Safe to rerun: what's merged already is left as it is; what's pending is checked to be
@@ -3851,8 +3934,10 @@ def merge_finish(main, cur):
         if not mh and not is_ancestor(m, tip, "HEAD"):
             p = run(GIT + ["merge", "--no-ff", "--no-commit", tip], m, check=False)
             if p.returncode != 0:
-                remaining = resolve_generated(m, conflicted(m), main.repos(), gitlinks=False)
-                remaining += [c for c in conflicted(m) if c not in remaining]
+                held = held_pins(m, cur)  # the code merge below records these pins
+                remaining = resolve_generated(m, [c for c in conflicted(m) if c not in held], main.repos(),
+                                              gitlinks=False)
+                remaining += [c for c in conflicted(m) if c not in remaining and c not in held]
                 if remaining or "CONFLICT" not in p.stdout + p.stderr:
                     run(GIT + ["merge", "--abort"], m, check=False)
                     detail = ", ".join(remaining) or (p.stderr.strip() or p.stdout.strip())
