@@ -440,6 +440,166 @@ def handoff_text(top, label):
     return text if len(text) <= HANDOFF_LIMIT else text[:HANDOFF_LIMIT] + "\n[… truncated; read the file for the rest]"
 
 
+# What `cudl summarize <log>` prints of a transcript, at most (characters): enough for an agent to write a
+# log's prose from, read in one go.
+SUMMARY_CAPS = {"prompt": 1000, "summary": 6000, "message": 1500, "total": 12000}
+
+
+def summary_due(w, legacy=False):
+    """[(log, frontmatter)] of the logs here whose session ended without a wrap, newest first: `needs_summary:
+    yes`, `ended:` and no `running_since:` (a resumed session keeps the flag while it runs), not a
+    subagent's (`parent:`: its parent's record), not a linked log whose session runs again elsewhere
+    (its home log isn't ended); this worktree's own, and in main those a finish brought (their feature
+    gone) and, when asked, imported `legacy` ones (which only main holds as its own)."""
+    live = {"main", *Lab(w.main).features()}
+    out = []
+    for p in sessions_dir(w.top).glob("*.md"):
+        fm = readable_frontmatter(p)
+        if fm.get("needs_summary") != "yes" or not fm.get("ended") or fm.get("running_since") or fm.get("parent"):
+            continue
+        f = fm.get("feature", "")
+        if not (f == w.label or (not w.feature and (f not in live if f != "legacy" else legacy))):
+            continue
+        if fm.get("role") == "continued":
+            home = session_home(w, fm.get("session") or "")[1]
+            hfm = readable_frontmatter(home) if home else {}
+            if home and (hfm.get("running_since") or not hfm.get("ended")):
+                continue
+        out.append((p, fm))
+    return sorted(out, key=lambda x: x[1].get("ended") or "", reverse=True)
+
+
+def transcript_material(t, agent):
+    """(first prompt, compactions, (line, last compaction summary), [(line, closing message)]) of a
+    transcript, read once, keeping only these. Claude Code's summary is its `isCompactSummary` record;
+    Codex's compactions carry none cudl relies on, so for Codex only its count."""
+    prompt, n, summary, closing = "", 0, None, []
+    with open(t, "rb") as f:
+        for i, line in enumerate(f, 1):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(r, dict) or r.get("isSidechain"):
+                continue
+            if agent == "codex":
+                pl = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+                if r.get("type") == "compacted":
+                    n += 1
+                elif r.get("type") == "response_item" and pl.get("type") == "message":
+                    if pl.get("role") == "user" and not prompt:
+                        prompt = codex_prompt(r) or ""
+                    elif pl.get("role") == "assistant":
+                        text = "\n".join(c.get("text", "") for c in pl.get("content") or []
+                                         if isinstance(c, dict) and c.get("type") == "output_text").strip()
+                        if text:
+                            closing = (closing + [(i, text[:SUMMARY_CAPS["message"] + 1])])[-3:]
+                continue
+            if r.get("type") == "system" and r.get("subtype") == "compact_boundary":
+                n += 1
+            elif r.get("type") == "user" and r.get("isCompactSummary"):
+                c = (r.get("message") or {}).get("content")
+                text = c if isinstance(c, str) else " ".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+                summary = (i, text[:SUMMARY_CAPS["summary"] + 1])  # only what is printed is kept
+            elif r.get("type") == "user" and not prompt:
+                prompt = (claude_prompt(r) or "")[:SUMMARY_CAPS["prompt"] + 1]
+            elif r.get("type") == "assistant":
+                content = (r.get("message") or {}).get("content")
+                text = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text") \
+                    if isinstance(content, list) else ""
+                if text.strip():
+                    closing = (closing + [(i, text.strip()[:SUMMARY_CAPS["message"] + 1])])[-3:]
+    return prompt, n, summary, closing
+
+
+def summary_material(w, log):
+    """What `cudl summarize <log>` prints: the log's facts, and from its transcript (found by the log's
+    path, its session's home log's, or its id) the first prompt, the last compaction summary, the closing
+    messages, each cut to its budget (SUMMARY_CAPS), saying where the rest is."""
+    fm, body = read_frontmatter(log)
+    sid, agent = fm.get("session") or "", fm.get("agent") or "claude"
+    home = session_home(w, sid)[1] if sid else None
+    t = find_transcript(sid, agent, fm.get("transcript"), readable_frontmatter(home).get("transcript") if home else None)
+
+    def cut(text, n, line):
+        text = text.strip()
+        return text if len(text) <= n else text[:n] + f"\n(cut; the rest: {t}, line {line})"
+
+    out = [f"# {lab_path(w, log.relative_to(w.top))}", ""]
+    out += [f"{k}: {fm[k]}" for k in ("session", "agent", "feature", "role", "from", "started", "ended", "goal",
+                                      "outcome", "lab", "repos", "touched", "compactions") if fm.get(k)]
+    if body.strip() and body.strip() != fresh_body(None).strip() and not body.startswith("Continued from"):
+        out += ["", "The log has prose already: keep it, and add to it."]
+    if fm.get("role") == "continued":
+        out += ["", f"A linked log: the session worked here from {fm.get('from') or 'elsewhere'}. Summarize what "
+                    f"it did in {fm.get('feature')}, not the whole session (its closing report may be about another)."]
+    if not t:
+        out += ["", "No transcript (gone, or never saved): the facts above are what there is. Write a goal if they "
+                    "show one, and `outcome: unknown`."]
+        return "\n".join(out) + "\n"
+    try:
+        prompt, n, summary, closing = transcript_material(t, agent)
+    except OSError as e:
+        return "\n".join(out + ["", f"The transcript can't be read ({e}): the facts above are what there is."]) + "\n"
+    out += ["", f"transcript: {t}"]
+    if prompt:
+        out += ["", "## The first prompt", cut(prompt, SUMMARY_CAPS["prompt"], 1)]
+    if summary:
+        others = sum(len(x) for x in out) + len(prompt) + sum(min(len(m), SUMMARY_CAPS["message"]) + 80 for _, m in closing)
+        room = max(1000, min(SUMMARY_CAPS["summary"], SUMMARY_CAPS["total"] - others - 400))  # the end stays whole
+        out += ["", f"## The last compaction summary ({n} compaction{'s' if n != 1 else ''}; the earlier "
+                    f"ones are in the transcript)", cut(summary[1], room, summary[0])]
+    else:
+        out += ["", f"({n} compaction{'s' if n != 1 else ''}; no compaction summary"
+                    f"{' cudl can read' if agent == 'codex' else ''}: the closing messages below are the record)"]
+    if closing:
+        out += ["", f"## The last {len(closing)} message{'s' if len(closing) != 1 else ''} of the agent"]
+        for line, text in closing:
+            out += ["", cut(text, SUMMARY_CAPS["message"], line)]
+    text = "\n".join(out) + "\n"
+    if len(text) > SUMMARY_CAPS["total"]:
+        text = text[:SUMMARY_CAPS["total"]] + f"\n(cut; the rest: {t})\n"
+    return text
+
+
+def cmd_summarize(a):
+    w = Lab.find()
+    if a.log:
+        p = Path(a.log)
+        p = (p if p.is_absolute() else Path.cwd() / p).resolve()
+        if not p.is_file() and not Path(a.log).is_absolute():
+            p = (w.top / a.log).resolve()
+        top = next((t for t in lab_tops(w) if p.parent == sessions_dir(t).resolve()), None)  # any worktree's
+        if not top or not p.is_file():
+            raise CudlError(f"{a.log}: not a session log of this lab (<worktree>/journal/sessions/…)")
+        print(summary_material(Lab(top), p), end="")
+        return
+    due = summary_due(w, legacy=a.legacy)
+    if not due:
+        print(f"no session log of {w.label} waits for a summary")
+        return
+    for p, fm in due:
+        t = find_transcript(fm.get("session") or "", fm.get("agent") or "claude", fm.get("transcript"))
+        print(f"{lab_path(w, p.relative_to(w.top))}  ended {fm.get('ended', '?')[:16]}"
+              f"{'' if t else '  (no transcript)'}")
+    print(f"{len(due)} to summarize: `cudl summarize <log>` gives one's material (the summarize skill)")
+
+
+def unwrapped_reminder(w):
+    """The start context's line about logs here that ended without a wrap over a day ago (not legacy ones):
+    frontmatter only, no transcript read."""
+    now = datetime.datetime.now().astimezone()
+    old = 0
+    for _, fm in summary_due(w):
+        try:
+            if (now - datetime.datetime.fromisoformat(fm.get("ended") or "")).total_seconds() > 86400:
+                old += 1
+        except (ValueError, TypeError):
+            continue
+    return (f"{old} session log{'s' if old != 1 else ''} here ended without a wrap over a day ago (`needs_summary: "
+            f"yes`): the summarize skill writes their prose (`.cudl/cudl summarize` lists them).") if old else ""
+
+
 def session_context(w, sf, source, agent="claude", home=None):
     """Facts, not instructions (those are in AGENTS.md): where this is, what's in flight."""
     parent = lab_parent(w, w.feature) if w.feature else None
@@ -467,6 +627,9 @@ def session_context(w, sf, source, agent="claude", home=None):
             lines += ["", "## Memory index (memory/MEMORY.md; see AGENTS.md › Memory)", text.strip()]
     if source == "compact":
         lines.append(f"(The context was just compacted; the session log is {log}.)")
+    reminder = unwrapped_reminder(w)
+    if reminder:
+        lines.append(reminder)
     # the handoff of where the work is now: the most recent feature, for a session that moved
     if last and last != w.label and w.feature_top(last).is_dir():
         text = handoff_text(w.feature_top(last), last)
@@ -515,6 +678,8 @@ def hook_session_start(a):
                 update_frontmatter(sf, transcript=found)  # a resumed session's transcript stayed where it began
             # a session start ran here (a resume, a compaction): it works from here until it ends
             update_frontmatter(sf, running_since=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+            if fm.get("outcome") not in (None, "", "open", "subagent", "legacy"):
+                update_frontmatter(sf, needs_summary="yes")  # written up before: what it does now isn't yet
     fm0 = read_frontmatter(sf)[0]
     parent = fm0.get("parent") or (read_frontmatter(session_home(w, sid)[1])[0].get("parent")
                                    if fm0.get("role") == "continued" and session_home(w, sid)[1] else None)

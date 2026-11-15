@@ -20,11 +20,11 @@ from cudl.lab import LAB_HOOKS, Lab, base_of, cmd_keep, repo_line
 from cudl.journal import build_index, last_session, readable_frontmatter, sessions_dir
 from cudl.stack import adopt_legacy, feature_finished, lab_cfg, lab_parent, parent_state
 from cudl.sessions import (
-    current_session, hook_input, hook_session_end, hook_session_start,
+    cmd_summarize, current_session, hook_input, hook_session_end, hook_session_start,
     hook_target, link_session, open_sessions, pending_notices,
 )
 from cudl.features import (
-    cmd_commit, cmd_new, cmd_open, cmd_push, cmd_squash, cmd_sync, cmd_take, hook_worktree_create,
+    cmd_commit, cmd_new, cmd_open, cmd_pr, cmd_private, cmd_push, cmd_squash, cmd_sync, cmd_take, hook_worktree_create,
 )
 from cudl.finish import cmd_finish, hook_worktree_remove, pending_finish
 from cudl.setup import USER_FILES, cmd_add, cmd_init, cmd_install, cmd_setup, cmd_upgrade
@@ -337,7 +337,8 @@ def cmd_ls(a):
               + (f"  ⇐ stacked on {parent}" if parent else "")
               + (f" ({pstate}: `cudl sync -f {label}` to follow the integration branches)" if pstate == "completed" else
                  f" (abandoned: `cudl sync -f {label} --reparent`)" if pstate == "abandoned" else "")
-              + ("  (finished, kept)" if label != "main" and feature_finished(w, label) else ""))
+              + ("  (finished, kept)" if label != "main" and feature_finished(w, label) else "")
+              + ("  (private)" if label != "main" and lab_cfg(w, label, "cudlprivate") == "true" else ""))
         for r in fw.repos().values():
             print("    " + repo_line(top, r))
         last = last_session(top, label)
@@ -595,6 +596,26 @@ def main(argv=None):
     ss.add_parser("page", parents=[here], allow_abbrev=False, help="write STATUS.md again (after changes made with plain git)")
     p.set_defaults(fn=cmd_status)
 
+    p = command("pr", help="a feature's upstream PR: link it, read its status from GitHub (gh, read only)")
+    ps = p.add_subparsers(dest="action", metavar="{link,status}", required=True)
+    q = ps.add_parser("link", parents=[here, trail], allow_abbrev=False, help="record this worktree's PR for a code "
+                      "repo (.cudl/prs/<feature>.json, committed)")
+    q.add_argument("repo")
+    q.add_argument("url", nargs="?", help="https://github.com/<owner>/<name>/pull/<n>")
+    q.add_argument("--push", metavar="REMOTE/BRANCH", help="where its branch is pushed (default: the branch's push "
+                   "remote and name)")
+    q.add_argument("--text", metavar="PATH", help="the lab file its text is written in")
+    q.add_argument("--remove", action="store_true", help="take the link out")
+    ps.add_parser("status", parents=[here], allow_abbrev=False, help="each linked PR: state, reviews, new comments, "
+                  "checks, and whether the branches here hold its head (in main: every worktree's)")
+    p.set_defaults(fn=cmd_pr)
+
+    p = command("private", help="mark a feature as private work: finish and push refuse it and the features "
+                "stacked on it (--off lifts it)")
+    p.add_argument("name")
+    p.add_argument("--off", action="store_true")
+    p.set_defaults(fn=cmd_private)
+
     p = command("ls", help="all features")
     p.set_defaults(fn=cmd_ls)
 
@@ -686,6 +707,12 @@ def main(argv=None):
     p.add_argument("--claude-projects", help="Claude Code projects directory (default: ~/.claude/projects)")
     p.add_argument("--codex-sessions", help="Codex sessions directory (default: ~/.codex/sessions)")
     p.set_defaults(fn=cmd_import_sessions)
+
+    p = command("summarize", here_too=True, help="the session logs here that ended without a wrap, or one's "
+                "material from its transcript, for writing its prose (the summarize skill)")
+    p.add_argument("log", nargs="?", help="a session log (journal/sessions/…): print its material")
+    p.add_argument("--legacy", action="store_true", help="list imported legacy sessions too")
+    p.set_defaults(fn=cmd_summarize)
 
     p = command("feedback", here_too=True, commits=True, help="record a note about cudl itself (a file in the main lab's "
                 "notes/cudl-feedback/); nothing is sent: --link prints how you pass a cleaned entry on, by hand")

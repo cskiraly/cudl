@@ -4,16 +4,19 @@
 
 import argparse
 import datetime
+import json
 import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 from cudl.core import (
-    AGENTS, CudlError, GIT, busy, changed_paths, check_signing, code_strays, conflicted, git, git_ok,
+    AGENTS, CudlError, GIT, busy, changed_paths, check_signing, code_strays, commit_selected, common_dir,
+    conflicted, git, git_ok,
     git_retry, has_staged, head_branch, head_sha, history_pins, in_progress, index_pins, is_ancestor,
     is_checkout, lab_changes, lab_lock, pinned, pinned_head, porcelain, run, short, stale_pin, status_entries,
     take_trailers, trailed,
@@ -27,6 +30,7 @@ from cudl.journal import (
     session_file, update_frontmatter,
 )
 from cudl.stack import (
+    private_in,
     adopt_legacy, feature_live, finish_destinations, follow_base, forget_rebase, lab_cfg,
     lab_children, lab_parent, net_result, parent_end, published_commits, rebase_checks,
     rebase_stacked, rebase_verdict, remade_commits, remake_lab, remake_plan, remake_published, rewrite_advice,
@@ -995,6 +999,38 @@ def push_remote(d, branch, override=None):
                         or git(d, "config", "remote.pushDefault", check=False))
 
 
+# Lines that say an agent wrote something, which nothing published may carry (the user's rule in every
+# lab): a session trailer (`Claude-Session:`, `Codex-Session:`), a Co-Authored-By naming an agent,
+# a session link on its own line, Claude Code's "Generated with" footer; anywhere in a message but its
+# subject (which may talk about them).
+SESSION_TRAILER_RE = re.compile(r"^\s*(?:Claude|Codex|Claude-Code)-Session:\s*\S", re.I)
+AGENT_COAUTHOR_RE = re.compile(r"^\s*Co-Authored-By:\s*(?:(?:Claude|Codex)\s*<|[^<]*<(?:noreply@anthropic\.com|[^>]*@openai\.com)>)", re.I)
+SESSION_LINK_RE = re.compile(r"^\s*<?(?:https?://)?claude\.ai/code/session_\S*\s*$", re.I)
+GENERATED_RE = re.compile(r"^\W*Generated with \[?Claude Code", re.I)
+
+
+def agent_lines(text, anywhere=False):
+    """The lines of a commit message, but its subject (a subject may talk about trailers), or, `anywhere`,
+    of a text to post, that say an agent wrote it."""
+    lines = text.splitlines()[0 if anywhere else 1:]
+    return list(dict.fromkeys(l.strip() for l in lines if SESSION_TRAILER_RE.match(l) or AGENT_COAUTHOR_RE.match(l)
+                              or SESSION_LINK_RE.match(l) or GENERATED_RE.match(l)))
+
+
+def unpublished_agent_lines(r, d, branch):
+    """[problem] of the commits `branch` would publish (on no remote-tracking branch) that say an agent
+    wrote them; None when the repo has no remote-tracking branch to tell what is published."""
+    if not git(d, "for-each-ref", "--count=1", "--format=x", "refs/remotes", check=False):
+        return None
+    out = []
+    for sha in git(d, "rev-list", branch, "--not", "--remotes", "--", check=False).splitlines():
+        msg = git(d, "log", "-1", "--format=%B", sha, check=False)
+        bad = agent_lines(msg)
+        if bad:
+            out.append(f"{r.name} {sha[:10]} ({msg.splitlines()[0][:60] if msg else ''}): {bad[0]}")
+    return out
+
+
 def cmd_push(a):
     w = Lab.find()
     main = Lab(w.main)
@@ -1002,24 +1038,281 @@ def cmd_push(a):
         top = main.feature_top(a.feature)  # a name, not a path
         if a.feature == "main" or not top.is_dir():
             raise CudlError(f"no feature {a.feature}")
+        held = private_in(main, a.feature)
+        if held:
+            raise CudlError(f"nothing pushed: {a.feature} holds private work ({held} is marked private): "
+                            f"`cudl private {held} --off` once it may go public")
         items = [(r, top / r.path, a.feature) for r in main.repos().values()
                  if head_branch(top / r.path) == a.feature]
         print(f"feature {a.feature}: its code branches (the lab stays local)")
     else:
         items = [(r, main.top / r.path, r.branch) for r in main.repos().values()]
         print("the integration branches (feature branches: cudl push --feature <name>; the lab stays local)")
+    pushes, problems = [], []
     for r, d, branch in items:
         remote = push_remote(d, branch, a.remote)
         if not remote:
             print(f"  {r.name}: {branch} has no push remote; skipped (--remote <name>, or "
                   f"git -C {d} config branch.{branch}.pushRemote <remote>)")
             continue
-        cmd = ["git", "-C", str(d), "push", "--no-follow-tags", remote, branch]  # branches only, never tags or keep refs
+        found = unpublished_agent_lines(r, d, branch)
+        if found is None:
+            print(f"  {r.name}: no remote-tracking branches, so what {branch} would publish can't be told: not "
+                  f"checked for agent lines (fetch first)")
+        problems += found or []
+        pushes.append((d, ["git", "-C", str(d), "push", "--no-follow-tags", remote, branch]))  # branches only
+    if a.feature:
+        for repo, link in sorted(pr_links(top, a.feature).items()):
+            t = top / link["text"] if link.get("text") else None
+            if t and t.is_file():
+                problems += [f"the PR text {link['text']}: {x}" for x in agent_lines(t.read_text(), anywhere=True)[:1]]
+    if problems:
+        raise CudlError("nothing pushed: what it would publish says an agent wrote it:\n  " + "\n  ".join(problems)
+                        + "\ntake those lines out first (an amend, or a rebase of the commits; the text by hand)")
+    for d, cmd in pushes:
         print("  " + " ".join(cmd))
         if a.yes:
             run(cmd, d)
     if not a.yes:
         print("(dry run: nothing pushed; pass --yes to push these)")
+
+
+# --- upstream PRs: a feature's link to its PR, and its status read from GitHub (with `gh`, GETs only) ---
+
+PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)/?\Z")
+PRS_DIR = ".cudl/prs"
+PR_SEEN = "cudl-pr-seen.json"
+
+
+class GhError(CudlError):
+    pass
+
+
+class RateLimited(GhError):
+    pass
+
+
+def pr_links(top, label):
+    """{repo: {url, push, text}} of a worktree's PR links (`.cudl/prs/<label>.json`)."""
+    f = Path(top) / PRS_DIR / f"{label}.json"
+    try:
+        return json.loads(f.read_text()) if f.is_file() else {}
+    except ValueError:
+        raise CudlError(f"{f} is unreadable: fix or remove it")
+
+
+def cmd_pr(a):
+    w = Lab.find()
+    if a.action == "link":
+        return pr_link(w, a)
+    return pr_status(w)
+
+
+def pr_link(w, a):
+    repos = w.repos()
+    if a.repo not in repos:
+        raise CudlError(f"unknown repo {a.repo}; known: {', '.join(repos) or 'none'}")
+    if not a.remove:
+        if not a.url or not PR_URL_RE.match(a.url):
+            raise CudlError("a PR link is a GitHub pull request's url: https://github.com/<owner>/<name>/pull/<n>")
+        text = None
+        if a.text:
+            t = (w.top / a.text).resolve()
+            if not t.is_file() or w.top.resolve() not in t.parents or (w.top / "code").resolve() in t.parents:
+                raise CudlError(f"--text {a.text}: not a file of the lab (outside code/)")
+            text = str(t.relative_to(w.top.resolve()))  # relative: the lab can move
+        d = w.top / repos[a.repo].path
+        branch = head_branch(d) if is_checkout(d) else None
+        remote = push_remote(d, branch) if branch else None
+        link = {"url": a.url, "push": a.push or (f"{remote}/{branch}" if remote else None), "text": text}
+    rel = f"{PRS_DIR}/{w.label}.json"
+    with lab_lock(w):  # read, change and commit together: another session may link another repo meanwhile
+        links = pr_links(w.top, w.label)
+        if a.remove:
+            if a.repo not in links:
+                raise CudlError(f"{w.label} has no PR link for {a.repo}")
+            del links[a.repo]
+            what = f"pr: {w.label} no longer links {a.repo}'s PR"
+        elif links.get(a.repo) == link:
+            print(f"{w.label}'s {a.repo} is linked to {a.url} already")
+            return
+        else:
+            links[a.repo] = link
+            what = f"pr: {w.label}'s {a.repo} is {a.url}"
+        (w.top / PRS_DIR).mkdir(parents=True, exist_ok=True)
+        (w.top / rel).write_text(json.dumps(links, indent=2, sort_keys=True) + "\n")
+        states = changed_paths(w.top, rel)
+        if states:
+            commit_selected(w.top, [rel], states, what)
+    print(what)
+
+
+def gh_get(path, paginate=False):
+    """`gh api` with GET, never with fields (which would make it a POST); paginated pages slurped into
+    one list. A rate limit is its own error: the run stops."""
+    args = ["gh", "api", "--method", "GET", *(["--paginate", "--slurp"] if paginate else []), path]
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    except FileNotFoundError:
+        raise CudlError("pr status reads GitHub with gh, which isn't installed (https://cli.github.com)")
+    except subprocess.TimeoutExpired:
+        raise GhError(f"gh api {path}: no answer in 120 s")
+    if p.returncode:
+        msg = (p.stderr or p.stdout).strip().splitlines()[-1:] or [f"exit {p.returncode}"]
+        raise (RateLimited if "rate limit" in msg[0].lower() else GhError)(f"gh api {path}: {msg[0]}")
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        raise GhError(f"gh api {path}: not JSON")
+
+
+def gh_list(path, key=None):
+    """Every item of a paginated list endpoint (a page is a list, or a dict holding `key`'s list)."""
+    return [x for page in gh_get(path, paginate=True) for x in (page.get(key, []) if key else page)]
+
+
+def pr_checks(o, n, ref):
+    """(passing, failing, pending) names of the check runs and commit statuses on a commit."""
+    ok, fail, pend = [], [], []
+    for r in gh_list(f"repos/{o}/{n}/commits/{ref}/check-runs", "check_runs"):
+        c = r.get("conclusion")
+        (pend if r.get("status") != "completed" or c is None else
+         ok if c in ("success", "neutral", "skipped") else fail).append(r.get("name") or "?")
+    for st in gh_list(f"repos/{o}/{n}/commits/{ref}/status", "statuses"):
+        {"success": ok, "pending": pend}.get(st.get("state"), fail).append(st.get("context") or "?")
+    return ok, fail, pend
+
+
+def pr_report(main, label, top, repo, link, since, finished=False):
+    """The lines `pr status` prints for one link, and the time its comments were read from (None for a
+    finished feature's link: only its state and whether the integration branch holds it are read)."""
+    o, n, num = PR_URL_RE.match(link["url"]).groups()
+    started = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pr = gh_get(f"repos/{o}/{n}/pulls/{num}")
+    state = "merged" if pr.get("merged") else "draft" if pr.get("draft") and pr.get("state") == "open" else pr.get("state")
+    head, base = pr["head"]["sha"], pr["base"]["ref"]
+    out = [f"{label} · {repo} · {link['url']} · {state}: {pr.get('title', '')}"]
+    repos = Lab(top).repos()
+    d = top / repos[repo].path if repo in repos else None
+    if finished:
+        if d and is_checkout(d) and repos[repo].branch and git_ok(d, "cat-file", "-e", f"{head}^{{commit}}"):
+            b = repos[repo].branch
+            out.append(f"  {b} {'holds' if is_ancestor(d, head, b) else 'doesn' + chr(39) + 't hold'} its head {head[:10]}")
+        return out, None
+    out.append(f"  base {base}; head {(pr['head'].get('repo') or {}).get('full_name', '?')}:{pr['head'].get('ref')} "
+               f"{head[:10]}" + (f"; pushed as {link['push']}" if link.get("push") else ""))
+    latest, bodies = {}, []
+    for r in gh_list(f"repos/{o}/{n}/pulls/{num}/reviews"):
+        who, st = (r.get("user") or {}).get("login", "?"), r.get("state") or ""
+        if st and st != "PENDING" and not (st == "COMMENTED" and latest.get(who) in ("approved", "changes requested")):
+            latest[who] = st.lower().replace("_", " ")  # a thread reply (a COMMENTED review) keeps the verdict
+        if (r.get("body") or "").strip() and (not since or (r.get("submitted_at") or "") >= since):
+            bodies.append({"user": r.get("user"), "updated_at": r.get("submitted_at"), "body": r["body"]})
+    if latest:
+        out.append("  reviews: " + ", ".join(f"{u}: {s}" for u, s in sorted(latest.items())))
+    q = f"?since={since}" if since else ""
+    comments = sorted(gh_list(f"repos/{o}/{n}/issues/{num}/comments{q}") + gh_list(f"repos/{o}/{n}/pulls/{num}/comments{q}")
+                      + bodies, key=lambda c: c.get("updated_at") or c.get("created_at") or "")
+    if not comments:
+        out.append(f"  no new comments since this clone last checked ({since})" if since else "  no comments")
+    else:
+        shown = comments if since else comments[-5:]  # all the new ones: the place moves past them
+        out.append(f"  {len(comments)} comment{'s' if len(comments) != 1 else ''} "
+                   + (f"new or edited since this clone last checked ({since}):" if since else
+                      f"(first check here{'; the latest 5' if len(comments) > 5 else ''}):"))
+        for c in shown:
+            first = next((l for l in (c.get("body") or "").splitlines() if l.strip()), "")
+            out.append(f"    {(c.get('user') or {}).get('login', '?')}: {first[:100]}")
+    ok, fail, pend = pr_checks(o, n, head)
+    on_base = set()
+    if fail:
+        try:
+            on_base = set(pr_checks(o, n, base)[1])
+        except RateLimited:
+            raise
+        except GhError:
+            pass
+    out.append(f"  checks on the head (not the merge): {len(ok)} passing, {len(fail)} failing, {len(pend)} pending"
+               + (": " + ", ".join(x + (f" (fails on {base} too)" if x in on_base else "") for x in fail) if fail else ""))
+    if d is None or not is_checkout(d):
+        out.append(f"  {repo} isn't checked out here: no local comparison")
+    elif not git_ok(d, "cat-file", "-e", f"{head}^{{commit}}"):
+        out.append(f"  the PR's head {head[:10]} isn't in this clone: unknown whether the branches here hold it "
+                   f"(git -C {d} fetch <its remote>)")
+    else:
+        branch, local = head_branch(d) or "HEAD", head_sha(d)
+        out.append("  " + ("the PR's head is this branch's" if local == head else
+                           f"{branch} is ahead of the PR's head: not pushed" if is_ancestor(d, head, local) else
+                           f"{branch} is behind the PR's head" if is_ancestor(d, local, head) else
+                           f"{branch} and the PR's head have diverged") + f" ({branch})")
+        feature = Lab(top).feature
+        branches = [repos[repo].branch] + ([base_of(d, feature, repos[repo])] if feature else [])
+        for b in dict.fromkeys(x for x in branches if x):
+            if git_ok(d, "rev-parse", "-q", "--verify", f"refs/heads/{b}"):
+                out.append(f"  {b} {'holds' if is_ancestor(d, head, b) else 'doesn' + chr(39) + 't hold'} it")
+    return out, started
+
+
+def pr_status(w):
+    main = Lab(w.main)
+    if w.feature:
+        sources = [(w.label, w.top)]
+    else:
+        live = main.features()
+        sources = [("main", main.main)] + [(f, main.main / "wt" / f) for f in live]
+        sources += [(f"{p.stem} (finished)", main.main) for p in sorted((main.main / PRS_DIR).glob("*.json"))
+                    if p.stem != "main" and p.stem not in live]
+    seen_file = common_dir(main) / PR_SEEN
+    try:
+        seen = json.loads(seen_file.read_text())
+    except (OSError, ValueError):
+        seen = {}
+    read, any_link = {}, False
+    try:
+        for label, top in sources:
+            for repo, link in sorted(pr_links(top, label.split(" ")[0]).items()):
+                any_link = True
+                try:
+                    lines, at = pr_report(main, label, top, repo, link, seen.get(link["url"]),
+                                          finished=label.endswith("(finished)"))
+                except RateLimited:
+                    raise
+                except GhError as e:
+                    print(f"{label} · {repo} · {link['url']}: {e}")
+                    continue
+                print("\n".join(lines))
+                if at:
+                    read[link["url"]] = at
+    except RateLimited as e:
+        raise CudlError(f"GitHub's rate limit: {e}; stopped there (the links read before keep their place)")
+    finally:
+        if read:
+            with lab_lock(main):
+                try:
+                    now = json.loads(seen_file.read_text())
+                except (OSError, ValueError):
+                    now = {}
+                for url, at in read.items():  # a slower run finishing later never moves a place back
+                    now[url] = max(now.get(url) or "", at)
+                seen_file.write_text(json.dumps(now, indent=2, sort_keys=True) + "\n")
+    if not any_link:
+        print("no PR links here (cudl pr link [-f <feature>] <repo> <url>)")
+
+
+def cmd_private(a):
+    w = Lab.find()
+    main = Lab(w.main)
+    validate_name(a.name)
+    if not (main.main / "wt" / a.name).is_dir():
+        raise CudlError(f"no feature {a.name}")
+    key = f"branch.feat/{a.name}.cudlprivate"
+    if a.off:
+        git(main.main, "config", "--unset", key, check=False)
+        print(f"{a.name} is no longer marked private: finish and push take it")
+    else:
+        git(main.main, "config", key, "true")
+        print(f"{a.name} is marked private: finish and push refuse it and the features stacked on it "
+              f"(`cudl private {a.name} --off` once it may go public; the mark is this clone's, not the lab's)")
 
 
 def hook_worktree_create(a):

@@ -12,6 +12,13 @@ From the labs' feedback since 0.2.0.
 - **`cudl sync --lab-only`** takes main's lab changes (an upgrade) into a feature without merging the
   code branches it owns: some features sit on an older base on purpose, and the merge of their code
   can conflict. `cudl upgrade` now suggests it for the features made before.
+- **Upstream PRs** (my-little-eth-node's proposal, its first version): `cudl pr link` records a feature's
+  pull request, `cudl pr status` reads it from GitHub with `gh` (read only: state, reviews, new comments,
+  checks, whether the branches here hold its head), `cudl private` keeps a feature out of `finish` and
+  `push`, and `cudl push` refuses commits (and a linked PR text) that say an agent wrote them.
+- **`cudl summarize` and a `summarize` skill**: the logs of sessions that ended without a wrap get
+  their prose. cudl prints a session's material from its transcript (the last compaction summary, the
+  closing messages, within a budget); the agent writes. The session start mentions old ones.
 - **`--exclude` for `split` and `import-sessions`**: leave out another line of work sharing the repo
   (its notes directory, its worktree's sessions). A split branch with nothing left once excluded is
   named rather than imported empty.

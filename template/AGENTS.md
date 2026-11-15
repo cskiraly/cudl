@@ -25,7 +25,7 @@ the memory, journal and handoffs.
   `finish`, `push` and `upgrade` are the user's to run; suggest them. So is renaming a code repo
   (the steps are in the cudl skill).
 - **Write findings and decisions down when they're settled** (`notes/`, `journal.md`), and use the
-  `wrap` skill before a session ends.
+  `wrap` skill before a session ends. A log whose session ended without a wrap waits for the `summarize` skill.
 
 ## Working
 
@@ -57,6 +57,9 @@ the memory, journal and handoffs.
   and the others that commit in the lab; never on a code commit. `commit` also takes the trailers
   your lab message (`-m lab=…`, which keeps them off the code commits) ends with for the other
   commits it makes.
+- A feature's upstream PR: `.cudl/cudl pr link -f <feature> <repo> <url> [--text <lab file>]`, and
+  `.cudl/cudl pr status` reads it (GitHub read only). Posting, commenting and pushing are the user's;
+  `cudl private <feature>` keeps private work out of finish and push (`--off` is the user's).
 - Feedback about cudl itself: `.cudl/cudl feedback "…"` (one file per entry, in the main lab).
   Write it about cudl, with no names, paths or other private details of the work, and tell the user
   you recorded it. Passing it on to cudl's maintainers is the user's, by hand: never open the links

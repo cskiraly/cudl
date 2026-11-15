@@ -73,7 +73,15 @@ it; [DESIGN.md](DESIGN.md) explains why it is built this way.
   - in a feature, the start context gives the lab's paths absolute, and the line shown to you gives them from the main lab (`wt/<feature>/…`): a bare `journal/…` would read as the main lab's.
   - with a Go module in a code checkout, the start context says that Go stamps builds there with the lab's commit (it finds a repository only by a `.git` directory), and how to build without it.
 - A `/wrap` skill fills in the log, rewrites the handoff and commits.
+- A log whose session ended without a wrap (`needs_summary: yes`) gets its prose from the `summarize` skill: `cudl summarize` lists them, and `cudl summarize <log>` prints a session's material from its transcript (the facts, the first prompt, the last compaction summary, the closing messages, each cut to a budget), for the agent to write from. The session start mentions those over a day old.
 - `cudl import-sessions <paths>` indexes older Claude Code and Codex sessions as legacy entries. It finds them by recorded working directory, worktrees included, less a directory given with `--exclude` (another line of work's worktree); it's idempotent and handles ids that share a prefix.
+
+## Upstream PRs
+
+- `cudl pr link [-f <feat>] <repo> <url> [--push <remote>/<branch>] [--text <lab file>]` records a feature's pull request (one file per worktree, `.cudl/prs/<feature>.json`, committed, kept in main after the finish); `--remove` takes it out.
+- `cudl pr status` reads each linked PR from GitHub with `gh` (GET requests only): its state, each reviewer's latest review, the comments since this clone last checked, the head's checks (failing ones also looked up on the base branch), whether the local branch is the PR's head, ahead or behind, and whether the integration branches hold it ("unknown" when the head isn't fetched). In main it covers every worktree's links, finished features' too.
+- `cudl private <feat>` marks private work (a security fix under triage): `finish` and `push --feature` refuse it and every feature stacked on it until `cudl private <feat> --off`. The mark is the clone's git config, not the lab's.
+- `cudl push` refuses to publish commits that say an agent wrote them (a `<Word>-Session:` trailer, a Co-Authored-By naming an agent, a session link, Claude Code's "Generated with" line), dry run included, judged on the commits no remote-tracking branch has; `push --feature` also checks the linked PR texts.
 
 ## Agents
 

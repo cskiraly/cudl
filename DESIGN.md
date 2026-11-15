@@ -1214,6 +1214,42 @@ Decisions made while building:
   worktree hooks exit non-zero, which makes Claude Code abort the worktree operation.
 - **`cudl push` is a dry run** unless given `--yes`, and pushes only the integration branches.
 
+## Upstream PRs
+
+From my-little-eth-node's proposal (10-06), after a week of upstream PRs from its features: what was done
+by hand (PR texts in lab files, "is the PR in the integration branch yet?", a dozen `gh` calls to read CI
+and reviews, private work kept out of public branches by care). Its first version: a link, a status, guards.
+GitHub stays read-only: cudl reads with `gh api --method GET` (never with fields, which would make it a
+POST), and the user posts, comments and merges.
+
+- A link is one file per worktree, `.cudl/prs/<label>.json`, `{repo: {url, push, text}}`: two features'
+  links never conflict, and a finished feature's stays in main as history (`pr status` in main lists it
+  as finished). A reused feature name inherits the old file (`pr link --remove`). `push` is shown, not used.
+- `pr status` reads the PR (state, base, head repository, ref and sha), its reviews (paginated: a later
+  review after a page break counts), its comments since this clone last checked (per PR, in `<git common
+  dir>/cudl-pr-seen.json`, advanced only after every endpoint answered, to the run's start less a minute;
+  GitHub's `since` is "updated after", so an edited comment shows again), and the check runs and commit
+  statuses on the head, in the base repository (head only, not the test merge); the failing ones are
+  looked up on the base branch too, by name. The local comparison uses the objects here: a head not
+  fetched gives "unknown", not "no". One link's error is printed and the rest go on; a rate limit stops
+  the run, the links read before keep their place.
+- `cudl private <f>` is local config (`branch.feat/<f>.cudlprivate`): finish (not `--abandon`) and
+  `push --feature` refuse that feature and every feature holding its commits: stacked on it (while it is
+  live: a new feature reusing a finished parent's name isn't it) or with a code repo based on it
+  (`--base`); abandoning a private parent marks its children. Towards any remote. A merge by hand or a
+  cherry-pick isn't seen, and a clone doesn't carry the mark.
+- `cudl push` reads the commits each branch would publish, those no remote-tracking branch has, on any
+  remote, a private one included (with none at all, it says it can't tell, and doesn't judge): a
+  `Claude-Session:` or `Codex-Session:` trailer, a Co-Authored-By naming Claude or Codex or an agent's
+  address (`noreply@anthropic.com`, an `openai.com` one), a session link on its own line, or Claude
+  Code's "Generated with" line, anywhere in the message but its subject (which may talk about them),
+  refuses the push, naming the commits. `finish` checks the commits it would merge the same way, before
+  merging, where an amend is cheap. `push --feature` checks the linked PR texts too, every line.
+- `pr status` shows every new comment and review text since this clone last checked (and when that
+  was; a first check, the latest five), and a thread reply (a COMMENTED review) doesn't replace a
+  reviewer's verdict. A finished feature's link gets one read: its state, and whether the integration
+  branch holds its head. The place is this clone's, shared by whoever runs it, agents included.
+
 ## Status
 
 Checked live, in scratch labs with real Claude Code and Codex sessions (headless, and interactive
@@ -1224,9 +1260,21 @@ the hooks are trusted. The sections above say what each check found and what cha
 
 Open:
 
-- The summarizer for sessions that ended without a wrap: their logs carry `needs_summary: yes`, and
-  nothing writes their prose yet. Its best input is in the transcript: the agent's own summary at
-  each compaction.
+- The summarizer for sessions that ended without a wrap (`needs_summary: yes`): cudl calls no model, so
+  the work splits. `cudl summarize` lists a worktree's logs whose session ended (`ended:`, no
+  `running_since:`: a resumed session keeps the flag), not subagents' (their parent's record) nor a
+  stacked feature's inherited copies; in main also those a finish brought, and imported `legacy` ones
+  only with `--legacy`. `cudl summarize <log>` reads the transcript once (found by the log's path, the
+  session's home log's, or its id) and prints the facts, the first prompt, the last compaction summary
+  (Claude Code's `isCompactSummary`; Codex's compactions carry none cudl relies on) and the closing
+  messages, each cut to a budget with where the rest is. The template's `summarize` skill writes the
+  prose, one session per worktree, reading the log again before each edit, and leaves the logs to the
+  session's next commit. The start context mentions logs over a day old (frontmatter only). What a
+  material without a compaction summary shows is the end of a session, not all of it. A linked log is
+  listed only once its session's home log has ended too; a log written up before (its outcome no longer
+  open) gets `needs_summary: yes` again when its session resumes, so new work ended without a wrap is
+  listed. A session that died without its end hook (no `ended:`) isn't listed: its log says it runs. The
+  excerpts are cut as the transcript is read (memory stays small: 517 MB read in 3 s, 42 MB at most).
 - The hooks' time on a large lab. A session end took 0.33 s on 400 logs in 6 worktrees; Codex clamps
   a SessionEnd hook to 3 s.
 - A session started inside `code/<repo>` by mistake loads none of the lab: no instructions, settings,

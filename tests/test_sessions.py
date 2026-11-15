@@ -1466,5 +1466,134 @@ class TestSessions(CudlTest):
         self.assertNotIn(b[:8], tracked)
 
 
+    # --- summaries of sessions that ended without a wrap ---
+
+    def unwrapped(self, sid, top=None, transcript=None, days_ago=2):
+        """A session that ended without a wrap: its log has `needs_summary: yes` and `ended:`, days ago."""
+        top = top or self.w
+        self.start(sid, top, CLAUDE_CODE_SESSION_ID=sid)
+        log = next((top / "journal/sessions").glob(f"*-{sid[:8]}.md"))
+        when = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - days_ago * 86400))
+        text = "".join(l for l in log.read_text().splitlines(keepends=True) if not l.startswith("running_since:"))
+        text = text.replace("\nstarted:", f"\nended: {when}\nneeds_summary: yes\nstarted:", 1)
+        if transcript:
+            text = "".join(f"transcript: {transcript}\n" if l.startswith("transcript:") else l
+                           for l in text.splitlines(keepends=True))
+        log.write_text(text)
+        return log
+
+    def claude_transcript(self, sid, records):
+        t = self.root / ".claude/projects/-sum" / f"{sid}.jsonl"
+        t.parent.mkdir(parents=True, exist_ok=True)
+        t.write_text("".join(json.dumps(r) + "\n" for r in records))
+        return t
+
+    def test_summarize_lists_the_logs_that_ended_without_a_wrap(self):
+        """Logs with `needs_summary: yes` of sessions that ended (not a running one, not a subagent's, not a
+        wrapped one), newest first, saying whether the transcript is there."""
+        a, b, c, d = (f"d{i}e{i}d{i}e{i}-0000-4000-8000-000000000001" for i in range(1, 5))
+        self.exchange(a)
+        la = self.unwrapped(a, days_ago=1)
+        lb = self.unwrapped(b, days_ago=3)  # its transcript is nowhere
+        self.start(c, CLAUDE_CODE_SESSION_ID=c)  # running
+        self.unwrapped(d, days_ago=2)
+        ld = next((self.w / "journal/sessions").glob(f"*-{d[:8]}.md"))
+        ld.write_text(ld.read_text().replace("needs_summary: yes", "needs_summary: no"))
+        out = self.cudl("summarize").stdout
+        self.assertLess(out.index(la.name), out.index(lb.name))
+        self.assertNotIn(c[:8], out)
+        self.assertNotIn(d[:8], out)
+        self.assertIn("no transcript", out.split(lb.name)[1].splitlines()[0])
+
+    def test_summarize_gives_a_session_s_material_within_a_budget(self):
+        """`summarize <log>`: the facts, the first prompt, the last compaction summary (cut to its budget,
+        saying where the rest is), how many there were, the closing messages; not an earlier summary."""
+        a = "d5d5d5d5-0000-4000-8000-000000000005"
+        t = self.claude_transcript(a, [
+            {"type": "user", "message": {"role": "user", "content": "Fix the dial deadline"}},
+            {"type": "system", "subtype": "compact_boundary"},
+            {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "FIRST SUMMARY " * 50}},
+            {"type": "system", "subtype": "compact_boundary"},
+            {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "SECOND " + "x" * 9000}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done: the fix is in abc123."}]}},
+        ])
+        log = self.unwrapped(a, transcript=t)
+        out = self.cudl("summarize", str(log.relative_to(self.w))).stdout
+        self.assertIn("Fix the dial deadline", out)
+        self.assertIn("2 compactions", out)
+        self.assertIn("SECOND", out)
+        self.assertNotIn("FIRST SUMMARY", out)
+        self.assertIn("(cut; the rest:", out)
+        self.assertIn("Done: the fix is in abc123.", out)
+        self.assertLess(len(out), 14000)
+
+    def test_summarize_reads_a_codex_rollout_s_messages(self):
+        a = "d6d6d6d6-0000-4000-8000-000000000006"
+        t = self.root / ".codex/sessions/2026/11/01" / f"rollout-2026-11-01T00-00-00-{a}.jsonl"
+        t.parent.mkdir(parents=True, exist_ok=True)
+        t.write_text(json.dumps({"type": "session_meta", "payload": {"id": a, "cwd": str(self.w)}}) + "\n")
+        with open(t, "a") as f:
+            for text in ("first look", "The review: two findings, both fixed."):
+                f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                                    "content": [{"type": "output_text", "text": text}]}}) + "\n")
+        self.start(a, agent="codex", CODEX_THREAD_ID=a)
+        log = next((self.w / "journal/sessions").glob(f"*-{a[:8]}.md"))
+        log.write_text("".join(l for l in log.read_text().splitlines(keepends=True) if not l.startswith("running_since:"))
+                       .replace("\nstarted:", "\nended: 2026-11-01T00:00:00+00:00\nneeds_summary: yes\nstarted:", 1))
+        out = self.cudl("summarize", str(log)).stdout
+        self.assertIn("two findings, both fixed", out)
+        self.assertIn("no compaction summary", out)
+
+    def test_summarize_lists_only_what_this_worktree_owns_and_has_ended(self):
+        """Not a subagent's log, not a stacked feature's inherited copy, not a linked log whose session runs
+        again elsewhere; a summarized log whose session was resumed and ended again unwrapped is listed
+        again; a log listed in a feature can be given from main by the path it was listed with (the code
+        reviews)."""
+        a, k, r = "dacad1d1-0000-4000-8000-000000000001", "dbcbd1d1-0000-4000-8000-000000000002", \
+            "dcccd1d1-0000-4000-8000-000000000003"
+        self.cudl("new", "p")
+        pt = self.w / "wt/p"
+        la = self.unwrapped(a, top=pt)
+        self.start(k, pt, CLAUDE_CODE_SESSION_ID=k, CUDL_SESSION_ID=a)  # a's subagent, ended
+        lk = next((pt / "journal/sessions").glob(f"*-{k[:8]}.md"))
+        lk.write_text(lk.read_text().replace("\nstarted:", "\nended: 2026-11-01T00:00:00+00:00\nneeds_summary: yes\nstarted:", 1))
+        self.cudl("commit", "-m", "logs", cwd=pt)
+        self.cudl("new", "c", "--from", "p")
+        out = self.cudl("summarize", "-f", "p").stdout
+        self.assertIn(la.name, out)
+        self.assertNotIn(k[:8], out)
+        self.assertNotIn(a[:8], self.cudl("summarize", "-f", "c").stdout)  # its inherited copy
+        self.assertIn(a[:8], self.cudl("summarize", str(la)).stdout)  # from main, the path listed
+        # summarized, then resumed and ended without a wrap: due again
+        la.write_text(la.read_text().replace("needs_summary: yes", "needs_summary: no").replace("outcome: open", "outcome: done"))
+        self.session("session-start", a, pt)
+        self.session("session-end", a, pt)
+        self.assertIn(la.name, self.cudl("summarize", "-f", "p").stdout)
+        # r worked in p from main with -f (a linked log there), ended, then runs again in main
+        self.start(r, CLAUDE_CODE_SESSION_ID=r)
+        self.cudl("commit", "-f", "p", "-m", "r's link", env={"CLAUDE_CODE_SESSION_ID": r})
+        lr = next((pt / "journal/sessions").glob(f"*-{r[:8]}.md"))
+        lr.write_text(lr.read_text().replace("\nstarted:", "\nended: 2026-11-01T00:00:00+00:00\nneeds_summary: yes\nstarted:", 1))
+        self.assertNotIn(r[:8], self.cudl("summarize", "-f", "p").stdout)
+
+    def test_upgrade_brings_the_summarize_skill(self):
+        import shutil
+        shutil.rmtree(self.w / ".agents/skills/summarize")
+        (self.w / ".claude/skills/summarize").unlink()
+        self.cudl("upgrade")
+        self.assertTrue((self.w / ".agents/skills/summarize/SKILL.md").is_file())
+        self.assertTrue((self.w / ".claude/skills/summarize").exists())
+
+    def test_the_session_start_mentions_old_unwrapped_logs(self):
+        """A line at the start when logs here ended without a wrap over a day ago; none otherwise."""
+        a, b = "d7d7d7d7-0000-4000-8000-000000000007", "d8d8d8d8-0000-4000-8000-000000000008"
+        ctx = json.loads(self.start(b, CLAUDE_CODE_SESSION_ID=b).stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn("without a wrap", ctx)
+        self.unwrapped(a, days_ago=2)
+        ctx = json.loads(self.start(b, CLAUDE_CODE_SESSION_ID=b).stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("1 session log here ended without a wrap", ctx)
+        self.assertTrue((self.w / ".agents/skills/summarize/SKILL.md").is_file())
+        self.assertTrue((self.w / ".claude/skills/summarize").exists())
+
 if __name__ == "__main__":
     unittest.main()

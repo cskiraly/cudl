@@ -51,6 +51,31 @@ def feature_finished(lab, name):
     return lab_cfg(lab, name, "cudlfinished")
 
 
+def private_in(lab, feat):
+    """The feature marked private (`cudl private`) among feat and the features whose commits it holds:
+    the live parent it is stacked on, and a feature a code repo of it is based on (`--base`), theirs in
+    turn; or None. A finished or abandoned parent is no longer followed (a new feature by its name isn't
+    it; an abandoned private parent marks its children at the abandon)."""
+    todo, seen = [feat], set()
+    while todo:
+        f = todo.pop()
+        if not f or f in seen:
+            continue
+        seen.add(f)
+        if lab_cfg(lab, f, "cudlprivate") == "true":
+            return f
+        parent = lab_parent(lab, f)
+        if parent and parent_state(lab, f) == "live":
+            todo.append(parent)
+        for r in lab.repos().values():
+            base = git(lab.main / r.path, "config", f"branch.{f}.cudlbase", check=False) \
+                if (lab.main / r.path / ".git").exists() else ""
+            # a base that is the parent goes by the parent's rule (a finished one isn't followed)
+            if base and base not in (f, parent) and git_ok(lab.main, "rev-parse", "-q", "--verify", f"refs/heads/feat/{base}"):
+                todo.append(base)
+    return None
+
+
 def feature_live(lab, name):
     return ((lab.main / "wt" / name).is_dir() and not feature_finished(lab, name)
             and git_ok(lab.main, "rev-parse", "-q", "--verify", f"refs/heads/feat/{name}"))

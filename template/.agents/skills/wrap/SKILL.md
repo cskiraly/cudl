@@ -10,7 +10,8 @@ Wrap up so the next session can start from the handoffs alone.
    (`journal/sessions/…` in that feature's worktree). Wrap each of them.
 2. **Session logs.** In each log, fill in `goal:`, `outcome:` (`done`, `partial`, `abandoned`),
    `next:` and `tags:`, and under the headings about 20 lines: Done (with commit ids), Learned,
-   Dead ends. Leave the fields the hooks keep (`session`, `started`, `lab`, `repos`, `touched`).
+   Dead ends. Leave the fields the hooks keep (`session`, `started`, `lab`, `repos`, `touched`); a
+   `needs_summary: yes` left from an earlier end without a wrap becomes `needs_summary: no`.
 3. **Handoffs.** Rewrite `handoff/<feature>.md` of each feature (`handoff/main.md` in the main lab)
    as one page: goal, state, open questions, next steps, pointers to the notes that matter.
 4. **Journal and memory.** Durable findings go to `journal.md` (citing the log); anything that

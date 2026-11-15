@@ -10,7 +10,9 @@
       "Bash(.cudl/cudl squash:*)",
       "Bash(.cudl/cudl keep:*)",
       "Bash(.cudl/cudl new:*)",
-      "Bash(.cudl/cudl feedback:*)"
+      "Bash(.cudl/cudl feedback:*)",
+      "Bash(.cudl/cudl summarize:*)",
+      "Bash(.cudl/cudl pr:*)"
     ],
     "ask": [
       "Bash(.cudl/cudl * --force*)"

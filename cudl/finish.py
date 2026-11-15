@@ -23,6 +23,7 @@ from cudl.journal import (
     readable_frontmatter, session_file, sessions_dir,
 )
 from cudl.stack import (
+    private_in,
     adopt_legacy, feature_finished, feature_live, lab_cfg, lab_children, lab_parent,
     mark_parent_done, parent_end, parent_state, remade_commits, remake_plan, remake_published, rewrite_advice,
     stacked_repos,
@@ -33,6 +34,7 @@ from cudl.sessions import (
 )
 from cudl.features import (
     check_clean, clean_problems, log_side, record_moved_pins, resolve_generated, sync_feature, take_repo, union_blob,
+    unpublished_agent_lines,
 )
 
 
@@ -213,6 +215,11 @@ def cmd_finish(a):
         st = load_finish_state(main)
         if st is None:
             finish_state_file(main).unlink(missing_ok=True)  # nothing, or a plan-less leftover
+        top = a.stack or a.feature or w.feature
+        held = private_in(main, top) if top and not a.abandon else None  # (its parents and bases too)
+        if held:  # private work goes into no integration branch, which gets pushed
+            raise CudlError(f"nothing merged: {top} holds private work ({held} is marked private): "
+                            f"`cudl private {held} --off` once it may go public")
         if a.stack:
             if a.keep and not (a.feature or a.abandon):
                 if st:
@@ -303,7 +310,8 @@ def abandon_feature(main, feat, force):
         intent = {"stamp": datetime.datetime.now().strftime("%Y%m%d-%H%M%S"), "id": lab_cfg(main, feat, "cudlid"),
                   "owned": [r.name for r in fw.repos().values()
                             if is_checkout(ftop / r.path) and head_branch(ftop / r.path) == feat],
-                  "kids": lab_children(main, feat)}  # before the rename takes feat's id along with its branch
+                  "kids": lab_children(main, feat),  # before the rename takes feat's id along with its branch
+                  "private": bool(private_in(main, feat))}  # the mark goes with the branch's config
         intent_f.parent.mkdir(exist_ok=True)
         tmp = intent_f.with_name(f"{intent_f.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(intent) + "\n")
@@ -323,6 +331,8 @@ def abandon_feature(main, feat, force):
         remove_feature(main.main, Lab(ftop), force=force, stamp=stamp)
     for c in kids:
         git(main.main, "config", f"branch.feat/{c}.cudlparentdone", f"abandoned {new}")
+        if intent.get("private"):  # it still holds the private parent's commits
+            git(main.main, "config", f"branch.feat/{c}.cudlprivate", "true")
     intent_f.unlink(missing_ok=True)
     print(f"abandoned {feat}: branches kept as {new}")
     if kids:
@@ -371,6 +381,13 @@ def wrong_branches(fw, feat):
             for r in fw.repos().values() if (b := head_branch(fw.top / r.path)) and b != feat]
 
 
+def agent_line_problems(fw, feat, owned):
+    """The commits a finish would merge into an integration branch, which gets pushed, that say an agent
+    wrote them: refused here, where an amend is cheap, not only by the push after it."""
+    found = [x for r in owned for x in unpublished_agent_lines(r, fw.top / r.path, feat) or []]
+    return [f"{x} (take the line out first: git commit --amend, or a rebase)" for x in found]
+
+
 def plan_finish(main, feat, no_ff, keep):
     """Every check of a finish, then what it will merge: the feature's lab and code tips as they are
     now, and the tips of what they merge into."""
@@ -388,6 +405,7 @@ def plan_finish(main, feat, no_ff, keep):
     problems = clean_problems(fw, skip=log_leftovers(fw)) + wrong_branches(fw, feat) + \
         ([] if keep else sessions_in_the_way(main, feat))
     owned = [r for r in fw.repos().values() if head_branch(ftop / r.path) == feat]
+    problems += agent_line_problems(fw, feat, owned)
     # an older pin of main's that the lab merge would put back (an older cudl's sync could leave one)
     merge = run(GIT + ["merge-tree", "--write-tree", "--no-messages", "HEAD", f"refs/heads/feat/{feat}"],
                 main.main, check=False)
@@ -679,7 +697,8 @@ def preflight_stack(main, chain):
             continue
         fw = Lab(ftop)
         problems += [f"{feat}: {p}" for p in clean_problems(fw, skip=log_leftovers(fw)) + wrong_branches(fw, feat)
-                     + sessions_in_the_way(main, feat, notes=False)]
+                     + sessions_in_the_way(main, feat, notes=False)
+                     + agent_line_problems(fw, feat, [r for r in fw.repos().values() if head_branch(ftop / r.path) == feat])]
         parent = lab_parent(main, feat)
         state, done = parent_end(main, feat)
         if state == "abandoned":
