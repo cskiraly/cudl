@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from cudl.core import (
-    CudlError, HANDOFF_LIMIT, MARKER, MEMORY_INDEX_LIMIT, RECENT_SESSIONS, busy, common_dir,
+    CudlError, HANDOFF_LIMIT, MARKER, MEMORY_INDEX_LIMIT, RECENT_SESSIONS, busy, changed_paths, common_dir,
     conflicted, git, git_ok, head_branch, head_sha, is_checkout, lab_changes, lab_lock, one_line,
     pinned, pinned_head, short, status_entries,
 )
@@ -608,34 +608,67 @@ PATCH_FILE_RE = re.compile(r"\*\*\* (?:(?:Add|Update|Delete) File|Move to): ([^\
 CODEX_SHELL = ("exec", "exec_command", "shell", "local_shell")
 
 
+def shell_text(text):
+    """A Codex call's command text as the shell sees it: its arguments' `cmd` (a JSON object), or the
+    script of its `exec` tool, whose command strings are escaped as JavaScript strings."""
+    try:
+        args = json.loads(text)
+    except ValueError:
+        args = None
+    if isinstance(args, dict):
+        cmd = args.get("cmd") or args.get("command") or ""
+        return " ".join(map(str, cmd)) if isinstance(cmd, list) else str(cmd)
+    return text.replace("\\\\", "\0").replace('\\"', '"').replace("\\n", "\n").replace("\\t", "\t").replace("\0", "\\")
+
+
+SHELL_SPLIT_RE = re.compile(r"&&|\|\||[;|\n]")
+
+
 def shell_writes(text, under):
     """The files directly in directory `under` that a shell command's text writes or removes, by what
-    it says, not what it mentions: the target of a redirect (`>`, `>>`, `2>`, `&>`), an operand of
-    `tee`, `sed -i`, `perl -i` or `rm`, the last operand of `cp`, `mv` or `install`, the literal path of
-    Python's `open(…, 'w'|'a'|'x')` or `….write_text(`/`write_bytes(`. A path counts spelled absolute
-    or as `<dir>/<name>` from the lab's top (`./` before it allowed), not under another directory (a
-    feature's copy). A heuristic: a path computed (`cd <dir> && cat > x`, a variable) isn't seen.
-    Returns absolute paths."""
+    it says, not what it mentions: the target of a redirect (`>`, `>>`, `2>`, `&>`); every operand of
+    `tee`, `sed -i`, `perl -i`, `rm`, `mv` (both names); the last operand of `cp` or `install` (or
+    the files a copy into the directory itself lands as); Python's `open(…, 'w'|'a'|'x')` or
+    `.write_text(`, on the path or on a name it was given to (`p = '…'`). A path counts spelled
+    absolute or as `<dir>/<name>` from the lab's top (`./` before it allowed), not under another
+    directory (a feature's copy). A heuristic: a path built otherwise (`cd <dir> && cat > x`,
+    `Path(dir) / name`) isn't seen. Returns absolute paths."""
     under = Path(under)
-    name = r"([^\s'\"`;|&<>()\\]+)"
-    path = (rf"(?:{re.escape(str(under))}/|(?<![^\s'\"=>(|;&])(?:\./)?{re.escape(under.name)}/){name}")
+    if f"{under.name}/" not in text:
+        return set()
+    name = r"([^\s'\"`;|&<>()\\#]+)"
+    path = rf"(?:{re.escape(str(under))}/|(?<![^\s'\"=>(|;&])(?:\./)?{re.escape(under.name)}/){name}"
     end = r"(?=$|[\s'\"`;|&)\\])"
-    ops = r"[^;|&\n]*?"  # the rest of one simple command
-    forms = [
-        rf"(?<![=\-])>{{1,2}}\|?\s*['\"]?{path}{end}",
-        rf"\btee\s{ops}(?<=[\s'\"]){path}{end}",
-        rf"\b(?:sed|perl)\s{ops}\s-[a-zA-Z]*i\S*\s{ops}(?<=[\s'\"]){path}{end}",
-        rf"\brm\s{ops}(?<=[\s'\"]){path}{end}",
-        rf"\b(?:cp|mv|install)\s{ops}\s['\"]?{path}['\"]?\s*(?=$|[;|&)\n\\])",
-        rf"\bopen\(\s*['\"]{path}['\"]\s*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax]",
-        rf"['\"]{path}['\"]\s*\)\s*\.write_(?:text|bytes)\(",
-    ]
+    exact = re.compile(rf"(?:{re.escape(str(under))}/|(?:\./)?{re.escape(under.name)}/)([^/]+)")
     out = set()
-    for f in forms:
-        for m in re.finditer(f, text):
-            if m.group(1).endswith(".md") or "/" not in m.group(1):
-                out.add(str(under / m.group(1)))
-    return out
+    for f in (rf"(?<![=\-<])(?:\d|&)?>{{1,2}}\|?\s*['\"]?{path}{end}",
+              rf"\bopen\(\s*['\"]{path}['\"]\s*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax]",
+              rf"['\"]{path}['\"]\s*\)\s*\.write_(?:text|bytes)\("):
+        out.update(m.group(1) for m in re.finditer(f, text))
+    for m in re.finditer(rf"\b(\w+)\s*=\s*(?:[\w.]*Path\(\s*)?['\"]{path}['\"]", text):
+        var = re.escape(m.group(1))
+        if re.search(rf"\bopen\(\s*{var}\s*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax]|\b{var}\.write_(?:text|bytes)\(", text):
+            out.add(m.group(2))
+    for part in SHELL_SPLIT_RE.split(text):
+        try:
+            words = shlex.split(part, comments=True)
+        except ValueError:
+            words = part.split()
+        while words and (re.fullmatch(r"\w+=.*", words[0]) or words[0] in ("sudo", "command", "env", "then", "do")):
+            words = words[1:]
+        if not words:
+            continue
+        cmd, args = Path(words[0]).name, [w for w in words[1:] if not re.fullmatch(r"\d?>&?\S*|&>\S*", w)]
+        names = [m.group(1) for w in args if (m := exact.fullmatch(w))]
+        if cmd in ("tee", "rm", "mv") or (cmd in ("sed", "perl") and any(re.fullmatch(r"-[a-zA-Z]*i\S*", w) for w in args)):
+            out.update(names)
+        if cmd in ("cp", "install", "mv") and len(args) > 1 and not any(w == "-t" or w.startswith("--target-directory") for w in args):
+            last = args[-1].rstrip("/")
+            if exact.fullmatch(args[-1]) and cmd != "mv":
+                out.add(exact.fullmatch(args[-1]).group(1))
+            elif last in (str(under), under.name, f"./{under.name}"):
+                out.update(Path(w).name for w in args[:-1] if not w.startswith("-"))
+    return {str(under / n) for n in out if n.endswith(".md") or "/" not in n}
 
 
 def files_written(transcript, under):
@@ -665,7 +698,7 @@ def files_written(transcript, under):
                         out.update(os.path.join(cwd, p.rstrip()) if cwd and not p.startswith("/") else p.rstrip()
                                    for p in PATCH_FILE_RE.findall(text))
                     if pl.get("name") in CODEX_SHELL:
-                        out.update(shell_writes(text, under))
+                        out.update(shell_writes(shell_text(text), under))
                 msg = r.get("message")
                 content = msg.get("content") if isinstance(msg, dict) else None
                 for c in content if isinstance(content, list) else []:
@@ -682,7 +715,28 @@ def files_written(transcript, under):
             if Path(p).parent == under}
 
 
-def session_writes(w, sid, under, changed):
+def session_tree(w):
+    """{session: {sessions it started}}, by the `parent:` of every log in the lab: one scan."""
+    tree = {}
+    for top in lab_tops(w):
+        for p in sessions_dir(top).glob("*.md"):
+            fm = readable_frontmatter(p)
+            if fm.get("parent") and fm.get("session"):
+                tree.setdefault(fm["parent"], set()).add(fm["session"])
+    return tree
+
+
+def descendants(tree, sid):
+    found, todo = set(), [sid]
+    while todo:
+        for k in tree.get(todo.pop(), ()):
+            if k not in found and k != sid:
+                found.add(k)
+                todo.append(k)
+    return found
+
+
+def session_writes(w, sid, under, changed, tree=None):
     """The changed files in `under` that session sid wrote: by its transcript, its Claude Code subagents'
     (`<transcript>/subagents/`, which its own doesn't show), and the transcripts of the sessions it
     started that have logs of their own (`parent:` sid, and theirs: a Codex it ran, a `claude -p`)."""
@@ -698,9 +752,8 @@ def session_writes(w, sid, under, changed):
             subs = []
         return [t, *map(str, subs)]
 
-    kids = {readable_frontmatter(p).get("session") for ps in lab_descendants(w, sid).values() for p in ps}
     found = set()
-    for s in [sid, *sorted(k for k in kids if k and k != sid)]:
+    for s in [sid, *sorted(descendants(tree if tree is not None else session_tree(w), sid))]:
         for t in transcripts(s):
             found |= files_written(t, under) & set(changed)
     return found
@@ -716,13 +769,14 @@ def memory_of_others(w, sid, changed):
     if not changed or not sid:
         return theirs
     running = dict.fromkeys(s for top in lab_tops(w) for s in open_sessions(Lab(top), but=(sid,)))
+    tree = session_tree(w) if running else {}
     for s in running:
         home = session_home(w, s)[1]
         if home and readable_frontmatter(home).get("parent"):
             continue  # a started session's writes are its parent's (session_writes), whose commit or end takes them
-        for p in session_writes(w, s, mem, changed):
+        for p in session_writes(w, s, mem, changed, tree):
             theirs.setdefault(p, s)
-    mine = session_writes(w, sid, mem, changed) if theirs else set()
+    mine = session_writes(w, sid, mem, changed, tree) if theirs else set()
     return {p: s for p, s in theirs.items() if p not in mine}
 
 
@@ -730,37 +784,48 @@ INDEX_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
 
 
 def index_links(text):
-    """The memory files an index's lines link (`[…](name.md)`, `(./name.md)`), by name."""
-    return {Path(m).name for line in text.splitlines() for m in INDEX_LINK_RE.findall(line)
-            if not m.startswith(("http:", "https:", "/"))}
+    """The memory files an index's lines link (`[…](name.md)`, `(./name.md)`, a `#part` dropped), by
+    name; a link out of the directory (`../notes/x.md`) or elsewhere isn't one."""
+    out = set()
+    for line in text.splitlines():
+        for m in INDEX_LINK_RE.findall(line):
+            m = re.split(r"[#?]", m, maxsplit=1)[0]
+            m = m[2:] if m.startswith("./") else m
+            if m and "/" not in m and ":" not in m:
+                out.add(m)
+    return out
 
 
 def index_holds(top, take, left):
     """{path: (session, names)} of memory paths a commit of `take` must leave besides `left` (path:
-    session): memory/MEMORY.md when a line HEAD's index doesn't have links a file the commit won't
-    hold (neither in HEAD nor added by it), with the deletions of files HEAD's index links: the
-    committed index never points at a file its commit lacks."""
-    index = "memory/MEMORY.md"
-    if index not in take or index in left:
-        return {}
-    try:
-        now = (Path(top) / index).read_text()
-    except (OSError, UnicodeDecodeError):
-        return {}
-    head = git(top, "show", f"HEAD:{index}", check=False)
-    old = set(head.splitlines())
+    session), so that the committed index never points at a file its commit lacks: memory/MEMORY.md
+    when a line HEAD's index doesn't have links a memory file that is there but that the commit won't
+    hold (neither in HEAD nor added by it); and while the index stays as HEAD has it with a change
+    this commit doesn't take (that one, or another session's), the deletions of files HEAD's index
+    links."""
+    index, top = "memory/MEMORY.md", Path(top)
     rest = {p for p in take if p not in left}
-    missing = sorted(n for n in index_links("\n".join(l for l in now.splitlines() if l not in old))
-                     if not ((f"memory/{n}" in rest and (Path(top) / "memory" / n).exists())
-                             or git_ok(top, "cat-file", "-e", f"HEAD:memory/{n}")))
-    if not missing:
-        return {}
-    who = next((left[f"memory/{n}"] for n in missing if f"memory/{n}" in left), None)
-    out = {index: (who, missing)}
-    for n in index_links(head):
-        p = f"memory/{n}"
-        if p in rest and not (Path(top) / p).exists():
-            out[p] = (who, [index[len("memory/"):]])
+    head = git(top, "show", f"HEAD:{index}", check=False)
+    out, who, stays = {}, left.get(index), False
+    if index in rest:
+        try:
+            now = (top / index).read_text()
+        except (OSError, UnicodeDecodeError):
+            return {}
+        old = set(head.splitlines())
+        missing = sorted(n for n in index_links("\n".join(l for l in now.splitlines() if l not in old))
+                         if (top / "memory" / n).is_file() and f"memory/{n}" not in rest
+                         and not git_ok(top, "cat-file", "-e", f"HEAD:memory/{n}"))
+        if missing:
+            who = next((left[f"memory/{n}"] for n in missing if f"memory/{n}" in left), None)
+            out[index], stays = (who, missing), True
+    elif changed_paths(top, index):
+        stays = True
+    if stays:
+        for n in index_links(head):
+            p = f"memory/{n}"
+            if p in rest and not (top / p).exists():
+                out[p] = (who, ["MEMORY.md"])
     return out
 
 
