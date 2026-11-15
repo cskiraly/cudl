@@ -34,7 +34,7 @@ from cudl.stack import (
 )
 from cudl.sessions import (
     PARENT_ENV, SESSION_ID_RE, commit_memory, current_session, hook_input, hook_target, link_session,
-    lab_descendants, memory_left, pins_to_record, say_left,
+    descendants, memory_left, pins_to_record, say_left, session_tree,
 )
 
 
@@ -277,20 +277,23 @@ def lab_path_known(top, p, head=True):
 
 def others_logs(w, sid, merging):
     """The changed session logs here that a whole `cudl commit` by session sid leaves: every other
-    session's (sid's own and its descendants' are its to commit). During a lab merge only the untracked
-    ones: a log the merge brings is staged, never untracked. Without a session (yours, from a shell),
-    none: you take all."""
+    session's, but those of sessions that ended (`ended:`, no `running_since:`: their ends couldn't commit
+    them, and in main no sync will); sid's own and its descendants' are its to commit. During a lab merge
+    only the untracked ones: a log the merge brings is staged, never untracked. Without a session (yours,
+    from a shell), none: you take all."""
     if not sid:
         return []
-    mine = {sid} | {readable_frontmatter(p).get("session") for ps in lab_descendants(w, sid).values() for p in ps}
     out = []
     for x, _, p in status_entries(w.top, "journal/sessions"):
         if not p.endswith(".md") or (merging and x != "?") or not (w.top / p).is_file():
             continue
-        s = readable_frontmatter(w.top / p).get("session")
-        if s and s not in mine:
-            out.append(p)
-    return out
+        fm = readable_frontmatter(w.top / p)
+        if fm.get("session") and fm["session"] != sid and not (fm.get("ended") and not fm.get("running_since")):
+            out.append((p, fm["session"]))
+    if not out:
+        return []
+    mine = descendants(session_tree(w), sid)
+    return [p for p, s in out if s not in mine]
 
 
 def cmd_commit(a):
@@ -388,8 +391,8 @@ def cmd_commit(a):
             others = others_logs(w, sid, merging)
             strays = add_all(w.top)
             # in main, what another running session wrote in the shared memory is its own to commit
-            staged = [] if w.feature or merging else git(w.top, "diff", "--cached", "--name-only", "-z", "--",
-                                                          "memory").split("\0")
+            staged = [] if w.feature or merging else git(w.top, "diff", "--cached", "--name-only", "--no-renames",
+                                                          "-z", "--", "memory").split("\0")
             theirs = memory_left(w, sid, [p for p in staged if p])
             if theirs:
                 git(w.top, "--literal-pathspecs", "reset", "-q", "--", *theirs)  # its file stays as it is
@@ -397,14 +400,13 @@ def cmd_commit(a):
             if others:
                 # their logs stay as they are, staged or not; the index lists exactly the logs committed
                 git(w.top, "--literal-pathspecs", "reset", "-q", "--", *others)
-                build_commit_index(w.top, [p for p in git(w.top, "diff", "--cached", "--name-only", "-z", "--",
-                                                          "journal/sessions").split("\0") if p])
+                build_commit_index(w.top, [p for p in git(w.top, "diff", "--cached", "--name-only", "--no-renames",
+                                                          "-z", "--", "journal/sessions").split("\0") if p])
                 git(w.top, "add", "--", "journal/INDEX.md")
                 names = sorted({readable_frontmatter(w.top / p).get("session", "")[:8] for p in others} - {""})
                 print(f"journal: left {len(others)} other sessions' log{'s' if len(others) != 1 else ''} "
                       f"(sessions {', '.join(names[:4])}{' …' if len(names) > 4 else ''}): theirs to commit, "
-                      f"by their own commit or end (sync and finish take those that ended; your commit from a "
-                      f"shell takes all)")
+                      f"by their own commit or end (your commit from a shell takes all)")
         if (only and not git_ok(w.top, "diff", "--cached", "--quiet", "--", *only)) or \
                 (not only and (has_staged(w.top) or merging)):
             trailers = []

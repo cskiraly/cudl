@@ -408,28 +408,35 @@ destructive, clean worktrees before removal, and a main lab with no pending chan
     rule above still took another session's work, and one it never covered:
     - A shell command's write counts (eip-8077-lab: `cat > …/memory/x.md <<'EOF'` in a running
       session, committed by another as `memory: from <feature>`). What counts is what the command
-      writes, not what it mentions: the target of a redirect (`>`, `>>`, `2>`, `&>`), an operand of
-      `tee`, `sed -i`, `perl -i` or `rm`, the last operand of `cp`, `mv` or `install`, the literal path
-      of Python's `open(…, 'w'|'a'|'x')` or before `.write_text(`. A read (`cat`, `git diff`, a copy
-      of it elsewhere, a redirect into another file) counts for nobody, so the committer looking at a
-      peer's file doesn't make it its own. The path is main's memory directory spelled out, or
-      `memory/<name>` from the lab's top; Codex's shell calls are its `exec` scripts (and the older
-      `exec_command`, `shell`).
+      writes, not what it mentions: the target of a redirect (`>`, `>>`, `2>`, `&>`); every operand of
+      `tee`, `sed -i`, `perl -i`, `rm`, and `mv` (both names); the last operand of `cp` or `install`, or
+      the files a copy into the directory itself lands as (a `cp -t` elsewhere is a read); Python's
+      `open(…, 'w'|'a'|'x')` or `.write_text(` on the path or on a name it was given to (`p = '…'`,
+      the labs' commonest shell edit of a memory). Each simple command is split into words as the
+      shell would. A read (`cat`, `git diff`, a copy of it elsewhere, a redirect into another file)
+      counts for nobody, so the committer looking at a peer's file doesn't make it its own. The path is
+      main's memory directory spelled out, or `memory/<name>` from the lab's top; Codex's shell calls
+      are its `exec` scripts (their JavaScript strings unescaped) and the older `exec_command`,
+      `shell`.
     - A session's writes include its Claude Code subagents' (`<transcript>/subagents/*.jsonl`, which
       its own transcript doesn't show) and those of the sessions it started with logs of their own (a
       Codex it ran: `parent:`), on both sides.
-    - `memory/MEMORY.md` goes in only when every file its new lines link is in HEAD or added by the
-      same commit (stark-mempool-lab: the index went in with another session's line, the file it
-      linked was left). Otherwise it waits, with the deletions of files HEAD's index links: the
-      committed index never points at a file its commit lacks. A line the committer added for its own
-      file waits with it meanwhile.
+    - `memory/MEMORY.md` goes in only when every memory file its new lines link (one that is there:
+      a dangling name, a `#part`, a link out of `memory/` don't count) is in HEAD or added by the same
+      commit (stark-mempool-lab: the index went in with another session's line, the file it linked was
+      left). Otherwise it waits; and while it waits with a change this commit doesn't take (that one,
+      another session's, or one staged and changed again), so do the deletions of files HEAD's index
+      links: the committed index never points at a file its commit lacks. A line the committer added
+      for its own file waits with it meanwhile.
     - Session logs (segmentation-lab: a wrap took 21 other sessions' logs, a running one's among
-      them). A session's whole `cudl commit` takes its own logs and its descendants' (`parent:`),
-      and leaves every other session's changed log, staged ones unstaged, saying whose; the index it
-      commits lists exactly the logs the commit holds, a withheld log as HEAD has it. No liveness is
-      needed: sync and finish take the logs of sessions that ended (and linked logs of sessions working
-      from elsewhere, which a removal would strand), and a commit without a session takes all. During
-      a lab merge only untracked logs are left: a log the merge brings is staged, never untracked.
+      them). A session's whole `cudl commit` takes its own logs and its descendants' (`parent:`), and
+      those of sessions that ended (`ended:`, no `running_since:`: an end that couldn't commit, which
+      in main no sync would take), and leaves every other session's changed log, staged ones unstaged,
+      saying whose; the index it commits lists exactly the logs the commit holds, a withheld log as
+      HEAD has it (staged paths read without git's rename pairing). Sync and finish also take linked
+      logs of sessions working from elsewhere, which a removal would strand; a commit without a session
+      takes all. During a lab merge only untracked logs are left: a log the merge brings is staged,
+      never untracked.
     - The memory commit says `memory: from <feature> (committed by session <id8>)`: the committer,
       since what it holds can still be anybody's (an ended session's leftovers, a write no transcript
       shows).
@@ -1231,13 +1238,14 @@ Open:
   unnoticed; the old lab tip is kept only in the reflog (every tree is the same, so no pin is lost).
 - Memory another running session wrote ("A helper, not a gatekeeper", "Whose work `commit` takes,
   again"): a write no transcript shows is anybody's, as before, and a shell command's write is read
-  from its text, so a computed path (`cd memory && cat > x.md`, a variable, `Path(dir) / name`)
-  isn't seen; a file two sessions wrote (other than `MEMORY.md`, which follows the files it links) goes
+  from its text, so a path built otherwise (`cd memory && cat > x.md`, `Path(dir) / name`) isn't seen,
+  and a relative `memory/x.md` counts as main's whatever the command's directory; a file two sessions wrote (other than `MEMORY.md`, which follows the files it links) goes
   with whichever commits first, and a session that once wrote a file counts as its writer for the rest
   of its life; a session that crashed, never ended, keeps the files it wrote out of
   the other sessions' commits until the user's own commit takes them; reading the running sessions'
-  transcripts costs time on long ones (a third of a second on 240 MB), and is done only when memory
-  changed.
+  transcripts (and their subagents') costs time, under the lab lock, and is done only when memory
+  changed: about 8 s for 22 running sessions with 2 GB of transcripts, on the largest lab (Fable's
+  measurement, 2026-11-15).
 - `journal.md` at a lab merge (a lab's feedback, 2026-10-25: 2 of 15 syncs stopped on it alone):
   sync and finish resolve its content conflict as git's union of both sides, and a lab made from now
   has `journal.md merge=union` (an older lab's `.gitattributes` is the user's, which `upgrade` doesn't
