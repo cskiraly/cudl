@@ -431,6 +431,26 @@ class TestStacks(CudlTest):
         self.assertTrue((self.w / "code/alpha/b1").exists())
         self.assertFalse((self.w / "wt/b").exists())
 
+    def test_finish_stack_with_keep_names_what_works(self):
+        """`--stack` doesn't take `--keep`; the refusal says what does: finish the bottom with --keep, then
+        the stack above it, which syncs each level first (stark-mempool-lab's feedback, 11-11; Codex's plan
+        review: `finish b` alone refuses until b syncs). The advice is followed here."""
+        self.stack("a", "b", "c")
+        p = self.cudl("finish", "--stack", "c", "--keep", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("cudl finish a --keep", p.stderr)
+        self.assertIn("cudl finish --stack c", p.stderr)
+        self.assertIn("cudl sync -f b", p.stderr)  # for keeping a level above too
+        self.cudl("finish", "a", "--keep")
+        # in stages: once a is finished, b's first step is its sync (Codex's code review)
+        p = self.cudl("finish", "--stack", "c", "--keep", check=False)
+        self.assertIn("`cudl sync -f b`, `cudl finish b --keep`", p.stderr)
+        self.cudl("finish", "--stack", "c")
+        self.assertTrue((self.w / "wt/a").is_dir())
+        self.assertFalse((self.w / "wt/b").exists() or (self.w / "wt/c").exists())
+        self.assertEqual(sorted(self.git(self.w / "code/alpha", "ls-tree", "--name-only", "dev").split()),
+                         ["README", "a1", "b1", "c1"])
+
     # rewritten parents: the code review
 
     def test_sync_rebase_refuses_a_result_that_differs(self):
