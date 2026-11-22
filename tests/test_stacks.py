@@ -1051,7 +1051,7 @@ class TestStacks(CudlTest):
         """The feedback's case: c made --from a, its code reset onto b's tip. `reparent -f c b` moves the
         four records; ls counts against b, and sync and finish --stack follow b, not a."""
         self.cudl("new", "a", "-r", "alpha")
-        self.work(self.w / "wt/a", "alpha", "a1", "1\n", "a one")
+        a1 = self.work(self.w / "wt/a", "alpha", "a1", "1\n", "a one")
         self.cudl("new", "b", "-r", "alpha")
         b1 = self.work(self.w / "wt/b", "alpha", "b1", "1\n", "b one")
         self.cudl("new", "c", "--from", "a")
@@ -1080,6 +1080,8 @@ class TestStacks(CudlTest):
         self.assertIn("finishing b → c", out)
         self.assertEqual(sorted(self.git(self.w / "code/alpha", "ls-tree", "--name-only", "dev").split()),
                          ["README", "b1", "b2", "c1"])
+        self.assertNotEqual(self.sh("git", "merge-base", "--is-ancestor", a1, "dev", cwd=self.w / "code/alpha",
+                                    check=False).returncode, 0)
         self.gc()
         self.cudl("keep", "--check")
 
@@ -1097,7 +1099,7 @@ class TestStacks(CudlTest):
         out = self.cudl("reparent", "-f", "c", "b").stdout
         self.assertIn("1 commit of a", out)
         self.assertIn("1 commit c doesn't hold", out)
-        self.assertRegex(out, r"\d+ lab commits? of a")
+        self.assertIn("3 lab commits of a", out)
         self.assertIn("cudl sync -f c", out)
         self.assertIn("cudl finish --stack c", out)
 
@@ -1161,23 +1163,41 @@ class TestStacks(CudlTest):
             return (self.sh("git", "config", "--get-regexp", r"^branch\.feat/", cwd=self.w, check=False).stdout,
                     self.sh("git", "config", "--get-regexp", r"^branch\.", cwd=ba, check=False).stdout)
         before = records()
-        for target, why in (("b", "itself"), ("c", "stacked on b"), ("done", "live"), ("nosuch", "live")):
-            p = self.cudl("reparent", "-f", "b", target, check=False)
-            self.assertNotEqual(p.returncode, 0, target)
-            self.assertIn(why, p.stderr, target)
-            self.assertEqual(records(), before, target)
+        for args, why in ((["b", "b"], "itself"), (["b", "c"], "stacked on b"), (["a", "c"], "stacked on a"),
+                          (["b", "done"], "live"), (["b", "nosuch"], "live"), (["b", "--base", "alpha=b"], "itself"),
+                          (["b", "--base", "alpha=c"], "stacked on b")):
+            p = self.cudl("reparent", "-f", *args, check=False)
+            self.assertNotEqual(p.returncode, 0, args)
+            self.assertIn(why, p.stderr, args)
+            self.assertEqual(records(), before, args)
         p = self.cudl("reparent", "-f", "done", "x", check=False)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("live", p.stderr)
         self.assertEqual(records(), before)
         intent = self.w / ".git/cudl-abandon/a.json"
         intent.parent.mkdir(exist_ok=True)
-        intent.write_text('{"stamp": "20261122-000000", "id": "x", "owned": ["alpha"], "kids": ["b"], "private": false}')
+        intent.write_text('{"stamp": "20261122-000000", "id": "%s", "owned": ["alpha"], "kids": ["b"], "private": false}'
+                          % self.cfg(self.w, "branch.feat/a.cudlid"))
         p = self.cudl("reparent", "-f", "b", "x", check=False)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("abandon", p.stderr)
         self.assertEqual(records(), before)
         intent.unlink()
+        xid = self.cfg(self.w, "branch.feat/x.cudlid")
+        intent = self.w / ".git/cudl-abandon/x.json"  # the new parent's abandon, stopped
+        intent.write_text('{"stamp": "20261122-000000", "id": "%s", "owned": ["alpha"], "kids": [], "private": false}' % xid)
+        p = self.cudl("reparent", "-f", "b", "x", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("abandon", p.stderr)
+        self.assertEqual(records(), before)
+        intent.unlink()
+        gd = Path(self.git(ba, "rev-parse", "--path-format=absolute", "--git-dir"))
+        (gd / "MERGE_HEAD").write_text(self.head(ba) + "\n")
+        p = self.cudl("reparent", "-f", "b", "x", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("merge", p.stderr)
+        self.assertEqual(records(), before)
+        (gd / "MERGE_HEAD").unlink()
         state = self.w / ".git/cudl-finish.json"
         state.write_text('{"command": "cudl finish --stack c", "stack": {"top": "c", "chain": ["a", "b", "c"]}}')
         p = self.cudl("reparent", "-f", "b", "x", check=False)
@@ -1185,15 +1205,12 @@ class TestStacks(CudlTest):
         self.assertIn("stopped before it was done", p.stderr)
         self.assertEqual(records(), before)
         state.unlink()
-        self.git(ba, "config", "branch.b.cudlrebaseonto", self.head(self.w / "wt/a/code/alpha"))
-        before = records()
-        p = self.cudl("reparent", "-f", "b", "x", check=False)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("rebase", p.stderr)
-        self.assertEqual(records(), before)
-        self.git(ba, "config", "--unset", "branch.b.cudlrebaseonto")
         p = self.cudl("reparent", "-f", "b", "a")
         self.assertIn("already", p.stdout)
+        # a `sync --rebase` aborted by hand left its record: cleared as the base changes
+        self.git(ba, "config", "branch.b.cudlrebaseonto", self.head(self.w / "wt/a/code/alpha"))
+        self.cudl("reparent", "-f", "b", "x")
+        self.assertEqual(self.cfg(ba, "branch.b.cudlrebaseonto"), "")
 
     def test_reparent_base_moves_only_the_code(self):
         """`--base alpha=b`: the code builds on b while the lab stays stacked on a, whose notes keep coming;
@@ -1201,7 +1218,7 @@ class TestStacks(CudlTest):
         self.cudl("new", "a", "-r", "alpha")
         self.work(self.w / "wt/a", "alpha", "a1", "1\n", "a one")
         self.cudl("new", "b", "-r", "alpha")
-        self.work(self.w / "wt/b", "alpha", "b1", "1\n", "b one")
+        b1 = self.work(self.w / "wt/b", "alpha", "b1", "1\n", "b one")
         self.cudl("new", "c", "--from", "a")
         ct, ca = self.w / "wt/c", self.w / "wt/c/code/alpha"
         self.git(ca, "reset", "-q", "--hard", "b")
@@ -1210,7 +1227,7 @@ class TestStacks(CudlTest):
         self.assertIn("reparent -f c b", out)  # what to run before finishing
         self.assertEqual(self.cfg(self.w, "branch.feat/c.cudlparent"), "a")
         self.assertEqual(self.cfg(ca, "branch.c.cudlbase"), "b")
-        self.assertEqual(self.cfg(ca, "branch.c.cudlparenttip"), "")
+        self.assertEqual(self.cfg(ca, "branch.c.cudlparenttip"), b1)  # a feature base: what it holds of it
         (self.w / "wt/a/notes/later.md").write_text("later\n")
         self.cudl("commit", "-m", "later notes", cwd=self.w / "wt/a")
         b2 = self.work(self.w / "wt/b", "alpha", "b2", "2\n", "b two")
@@ -1222,6 +1239,148 @@ class TestStacks(CudlTest):
         self.assertEqual(self.cfg(self.w, "branch.feat/c.cudlparent"), "b")
         self.assertEqual(self.cfg(ca, "branch.c.cudlbase"), "b")
         self.assertEqual(self.cfg(ca, "branch.c.cudlparenttip"), b2)
+
+    def test_reparent_rerun_after_a_failed_write_completes_it(self):
+        """A write that fails halfway (a config lock held): the rerun completes the change rather than taking
+        the old parent for a base of the feature's own."""
+        self.cudl("new", "a", "-r", "alpha")
+        self.work(self.w / "wt/a", "alpha", "a1", "1\n", "a one")
+        self.cudl("new", "b", "-r", "alpha")
+        self.work(self.w / "wt/b", "alpha", "b1", "1\n", "b one")
+        self.cudl("new", "c", "--from", "a")
+        common = Path(self.git(self.w / "code/alpha", "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        (common / "config.lock").write_text("")
+        p = self.cudl("reparent", "-f", "c", "b", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        (common / "config.lock").unlink()
+        self.cudl("reparent", "-f", "c", "b")
+        self.assertEqual(self.cfg(self.w, "branch.feat/c.cudlparent"), "b")
+        self.assertEqual(self.cfg(self.w / "wt/c/code/alpha", "branch.c.cudlbase"), "b")
+
+    def test_reparent_keeps_the_privacy_it_leaves(self):
+        """Private through a, reparented onto b, private too: c gets the mark itself, so lifting b's doesn't
+        publish a's commits. An abandon of a private feature marks the features whose code is based on it."""
+        self.cudl("new", "a", "-r", "alpha")
+        self.work(self.w / "wt/a", "alpha", "a1", "1\n", "a one")
+        self.cudl("new", "b", "-r", "alpha")
+        self.work(self.w / "wt/b", "alpha", "b1", "1\n", "b one")
+        self.cudl("new", "c", "--from", "a")
+        self.cudl("new", "d", "--from", "a")
+        self.cudl("private", "a")
+        self.cudl("private", "b")
+        self.cudl("reparent", "-f", "c", "b")
+        self.assertEqual(self.cfg(self.w, "branch.feat/c.cudlprivate"), "true")
+        self.cudl("private", "a", "--off")
+        self.cudl("reparent", "-f", "d", "--base", "alpha=b")
+        self.cudl("sync", "-f", "d")
+        self.cudl("finish", "b", "--abandon")
+        self.assertEqual(self.cfg(self.w, "branch.feat/d.cudlprivate"), "true")
+
+    def test_reparent_onto_a_namesake_of_its_old_parent(self):
+        """a abandoned, a new a made: c reparented onto it doesn't keep the old a's boundary, so its sync
+        sees no rewrite."""
+        self.cudl("new", "a", "-r", "alpha")
+        self.work(self.w / "wt/a", "alpha", "a1", "1\n", "a one")
+        self.cudl("new", "c", "--from", "a")
+        self.work(self.w / "wt/c", "alpha", "c1", "1\n", "c one")
+        self.cudl("finish", "a", "--abandon")
+        self.cudl("new", "a", "-r", "alpha")
+        self.work(self.w / "wt/a", "alpha", "a2", "2\n", "the new a")
+        out = self.cudl("reparent", "-f", "c", "a").stdout
+        self.assertIn("lab history", out)  # the abandoned a's, said without a count
+        self.assertEqual(self.cfg(self.w, "branch.feat/c.cudlparentdone"), "")
+        self.cudl("sync", "-f", "c")
+        self.assertTrue((self.w / "wt/c/code/alpha/a2").exists())
+
+    def test_the_split_base_through_to_the_finish(self):
+        """With the code on b and the lab on a: finish --stack refuses before finishing anything, naming the
+        reparent; the base's tip taken is recorded at each sync, so a squash of b before the promotion is
+        caught."""
+        self.cudl("new", "a", "-r", "alpha")
+        self.work(self.w / "wt/a", "alpha", "a1", "1\n", "a one")
+        self.cudl("new", "b", "-r", "alpha")
+        self.work(self.w / "wt/b", "alpha", "b1", "1\n", "b one")
+        self.cudl("new", "c", "--from", "a")
+        ct, ca = self.w / "wt/c", self.w / "wt/c/code/alpha"
+        self.git(ca, "reset", "-q", "--hard", "b")
+        self.work(ct, "alpha", "c1", "1\n", "c one")
+        self.cudl("reparent", "-f", "c", "--base", "alpha=b")
+        p = self.cudl("finish", "--stack", "c", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("reparent -f c b", p.stderr)
+        self.assertTrue((self.w / "wt/a").is_dir())
+        self.work(self.w / "wt/b", "alpha", "b2", "2\n", "b two")
+        self.cudl("sync", "-f", "c")
+        self.cudl("squash", "-m", "b, squashed", cwd=self.w / "wt/b")
+        self.cudl("reparent", "-f", "c", "b")
+        p = self.cudl("sync", "-f", "c", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("b was rewritten", p.stderr)
+
+    def test_a_split_base_that_finished_names_the_way_on(self):
+        """b, the code's base, finished first: c's sync names the reparent onto where it went."""
+        self.cudl("new", "a", "-r", "alpha")
+        self.work(self.w / "wt/a", "alpha", "a1", "1\n", "a one")
+        self.cudl("new", "b", "-r", "alpha")
+        self.work(self.w / "wt/b", "alpha", "b1", "1\n", "b one")
+        self.cudl("new", "c", "--from", "a")
+        self.cudl("reparent", "-f", "c", "--base", "alpha=b")
+        self.cudl("finish", "b")
+        p = self.cudl("sync", "-f", "c", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("reparent -f c --base alpha=", p.stderr)
+
+    def test_reparent_owns_what_the_feature_owns(self):
+        """A feature named like alpha's integration branch doesn't take that branch for its own; a checkout
+        switched away still moves, and is named."""
+        self.cudl("new", "dev", "-r", "beta")
+        self.cudl("new", "b", "-r", "alpha")
+        self.cudl("reparent", "-f", "dev", "b")
+        self.assertEqual(self.cfg(self.w / "code/alpha", "branch.dev.cudlbase"), "")
+        self.cudl("new", "a", "-r", "alpha")
+        self.cudl("new", "c", "--from", "a")
+        ca = self.w / "wt/c/code/alpha"
+        self.git(ca, "checkout", "-q", "--detach")
+        out = self.cudl("reparent", "-f", "c", "b").stdout
+        self.assertEqual(self.cfg(ca, "branch.c.cudlbase"), "b")
+        self.assertIn("switch", out)
+
+    def test_reparent_says_nothing_of_main_s_own_newer_pin(self):
+        """Neither feature owns beta; main's pin moved on and a took it in, b didn't: c's pin is main's, not
+        something to go back from."""
+        self.cudl("new", "a", "-r", "alpha")
+        self.cudl("new", "b", "-r", "alpha")
+        beta = self.w / "code/beta"
+        (beta / "x").write_text("x\n")
+        self.git(beta, "add", "x")
+        self.git(beta, "commit", "-q", "-m", "beta moves on")
+        self.cudl("commit", "-m", "beta's pin")
+        self.cudl("sync", "-f", "a")
+        self.cudl("new", "c", "--from", "a")
+        out = self.cudl("reparent", "-f", "c", "b").stdout
+        self.assertNotIn("beta", out)
+
+    def test_reparent_reports_from_what_cudl_recorded(self):
+        """The old parent's commits counted from the boundary cudl recorded, even after a move back; the
+        rebase to leave them out offered only without merges of the feature's own."""
+        self.cudl("new", "a", "-r", "alpha")
+        a1 = self.work(self.w / "wt/a", "alpha", "a1", "1\n", "a one")
+        self.cudl("new", "b", "-r", "alpha")
+        self.cudl("new", "c", "--from", "a")
+        self.cudl("new", "d", "--from", "a")
+        ct, ca = self.w / "wt/c", self.w / "wt/c/code/alpha"
+        self.work(self.w / "wt/d", "alpha", "d1", "1\n", "d one")
+        self.work(self.w / "wt/a", "alpha", "a2", "2\n", "a two")
+        self.cudl("sync", "-f", "c")  # took a2: the boundary
+        self.cudl("sync", "-f", "d")  # a merge of a2 with d's own
+        self.git(ca, "reset", "-q", "--hard", a1)  # moved back by hand
+        self.work(ct, "alpha", "c1", "1\n", "c one")
+        out = self.cudl("reparent", "-f", "c", "b").stdout
+        self.assertIn("1 commit of a", out)
+        self.assertIn("rebase --onto", out)
+        out = self.cudl("reparent", "-f", "d", "b").stdout
+        self.assertIn("2 commits of a", out)
+        self.assertNotIn("rebase --onto", out)
 
 if __name__ == "__main__":
     unittest.main()

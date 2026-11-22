@@ -815,8 +815,8 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
             base = s.onto if s else base_of(d, feat, r)
             why = base_problem(d, r, base)
             if why:
-                raise CudlError(f"nothing synced: {r.name}'s base: {why}; then git -C {d} config "
-                                f"branch.{feat}.cudlbase <branch>")
+                raise CudlError(f"nothing synced: {r.name}'s base: {why}; then `cudl reparent -f {feat} --base "
+                                f"{r.name}=<branch>` (where it went, if it was a feature that finished)")
             # the parent's tip as classified above: what the rebase went onto is what gets recorded
             sha = (s.onto_sha if s else None) or run(GIT + ["rev-parse", "-q", "--verify",
                                                            f"refs/heads/{base}^{{commit}}"], d, check=False).stdout.strip()
@@ -888,7 +888,7 @@ def sync_feature(w, rebase=False, force=False, reparent_abandoned=False, link=Tr
                 raise CudlError(f"merge conflict in {r.path} ({base} into {feat}): resolve it there, "
                                 f"then `cudl commit -a -m ...` and rerun cudl sync")
             print(f"{r.name}: merged {base}")
-        if parent and base == parent:
+        if (parent and base == parent) or feature_live(w, base):  # a feature base: what it took, to see a rewrite
             git(d, "config", f"branch.{feat}.cudlparenttip", sha)
     with lab_lock(w):
         if twins:  # the tip now, with the logs and pins committed above: they're its own too

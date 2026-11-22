@@ -20,6 +20,10 @@ Requested: $ARGUMENTS
   stacked feature) and main's lab. On a conflict, resolve it in the repo it names, commit, rerun.
   If the parent was rewritten, `sync --rebase` moves the feature's own commits onto it (published
   ones only with the user's `--force`).
+- **reparent** — when the feature's code has to build on another feature than its parent:
+  `.cudl/cudl reparent -f <name> <other>` (`main`: on none) changes what it is stacked on, and says
+  what the next sync and finish will do; `--base <repo>=<other>` moves one repo's code only, the lab
+  staying stacked as it is (reparent onto it before finishing).
 - **squash** — `.cudl/cudl squash -f <name>` folds the feature's commits into one per repo.
 - **finish** — the user runs it. Check with `ls` that the feature is committed and in sync, then
   give them `.cudl/cudl finish <name>`, or for a stacked feature `.cudl/cudl finish --stack <name>`

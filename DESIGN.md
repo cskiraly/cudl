@@ -303,21 +303,33 @@ top of it. What that exposed, and what cudl does now:
   abandoned parent stops `sync` until `--reparent`.
 - **`cudl reparent`** (2026-11, a lab's feedback: a feature made `--from A` whose code had to build on
   B's tip, moved there with `reset --hard`, while cudl still counted and merged against A). Config only:
-  the parent and its id (the end mark dropped), and per owned repo (its branch exists, checked out or
-  not) the base `new --from <B>` would give it (B where B owns the repo, else the integration branch,
-  or where a finished A went), with `cudlparenttip` = the merge base with B: the newest B commit it
-  holds. A repo with a base of its own keeps it, but one equal to the integration branch counts as the
-  default. `main` only from a live parent (after a finish `sync` does it, after an abandon `sync
-  --reparent`). The report counts the old parent's commits from the boundary cudl recorded, not its
-  branch now. A feature private through its old parent gets the mark itself, as at an abandon. Refused,
-  nothing written: a loop, a parent or source not live, a stopped finish, a stopped abandon that would
-  mark it, an operation in progress (checked before the branch: a rebase detaches HEAD), a stopped
-  `sync --rebase`. A rerun completes a partial change. **One parent per feature**: a split (the lab on
-  A's notes, the code on B's) is `--base <repo>=B`, which `sync` already follows; `finish` can't use a
-  base that is a live feature other than the parent (main's checkout would have to be on it), so the
-  feature reparents onto B before it finishes, and a rewrite of such a base isn't detected. Known
-  limits: a sync or take of the same feature running meanwhile isn't serialised with it; a repo it
-  doesn't own, pinned at A's commit B's lab never pinned, is only named (a sync keeps that pin).
+  the parent and its id (the end mark dropped), and per owned repo (its checkout on its branch, or its
+  branch with a recorded base: one switched away or detached is included and named; an integration
+  branch sharing the feature's name isn't) the base `new --from <B>` would give it (B where B owns
+  the repo, else the integration branch, or where a finished A went), with `cudlparenttip` = the
+  merge base with B: the newest B commit it holds; the boundary already recorded is kept when the same
+  live feature base goes on (not for a namesake). A repo with a base of its own keeps it, but one equal
+  to the integration branch counts as the default. `main` only from a live parent (after a finish
+  `sync` does it, after an abandon `sync --reparent`). The code repos are written before the lab's
+  parent: a failure halfway leaves the old parent named, and the rerun completes it. The report counts
+  the old parent's commits from the merge base with the boundary cudl recorded, not its branch now,
+  and offers the rebase that leaves them out only when the feature's own commits have no merges. A
+  feature whose privacy came from what it leaves gets the mark itself (also when the new parent is
+  private: lifting that one mustn't publish the old one's commits); an abandon of a private feature
+  marks the features based on it in a repo, as it marks its lab children. Refused, nothing written: a
+  loop, a parent or source not live, a stopped finish, a stopped abandon that would mark it or of the
+  new parent, an operation in progress (checked before the branch: a rebase detaches HEAD), a `--base`
+  naming the feature, a feature stacked on it, or a repo not checked out. A record of an aborted `sync
+  --rebase` is dropped as the base changes. **One parent per feature**: a split (the lab on A's notes,
+  the code on B's) is `--base <repo>=B`, which `sync` already follows, recording the B commit taken as
+  for a parent, so the later `reparent -f <f> B` keeps that boundary and a squash of B is caught.
+  `finish` can't use a base that is a live feature other than the parent (main's checkout would have
+  to be on it): it says to reparent onto it first, and `finish --stack` checks every level's
+  destinations before finishing any. Known limits: a squash of the new parent between a hand `reset
+  --hard` onto it and the reparent isn't caught (nothing recorded what was taken; its lab pins could
+  tell, as `parent_pin` does, at the cost of more mechanism); any stopped finish refuses a reparent;
+  a sync or take of the same feature running meanwhile isn't serialised with it; a repo it doesn't
+  own, pinned at a commit neither the new parent's lab nor main's ever pinned, is only named.
 - **Who runs what:** a table in `AGENTS.md`. Agents may run `new`, `squash`, `keep`, `sync`,
   `commit`, and `open` when asked; `finish`, `push`, `upgrade`, `split`, `clean-branch` are the
   user's. `cudl open` clears inherited session ids (and what marks a process as Claude Code's), so
