@@ -19,6 +19,9 @@ From the labs' feedback since 0.2.0.
 - **`cudl summarize` and a `summarize` skill**: the logs of sessions that ended without a wrap get
   their prose. cudl prints a session's material from its transcript (the last compaction summary, the
   closing messages, within a budget); the agent writes. The session start mentions old ones.
+- **A home for scripts**: the template's AGENTS.md says a script whose output a note cites is committed
+  beside the note, which gives the command; the wrap skill looks through the session's scratchpad for
+  such scripts, which a reboot would otherwise take with it.
 - **`--exclude` for `split` and `import-sessions`**: leave out another line of work sharing the repo
   (its notes directory, its worktree's sessions). A split branch with nothing left once excluded is
   named rather than imported empty.

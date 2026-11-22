@@ -16,7 +16,11 @@ the memory, journal and handoffs.
 - `memory/` — shared memory, one fact per file, indexed by `memory/MEMORY.md`.
 - `wt/<feature>/` — feature worktrees: a full lab on branch `feat/<feature>`, whose `code/<repo>`
   are worktrees of the same repositories, on branch `<feature>`.
-- `scratch/` — gitignored.
+- `scratch/` — gitignored: throwaway files only.
+- Scripts: one whose output a note, page or commit message cites, or that will be run again, is
+  committed in the lab beside what cites it (`notes/<topic>/`), and the note gives the command that
+  reruns it. A harness's scratchpad under `/tmp` is emptied at boot, and `scratch/` isn't committed:
+  one-offs only.
 
 ## The few rules
 

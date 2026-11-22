@@ -18,7 +18,11 @@ Wrap up so the next session can start from the handoffs alone.
    should change how future sessions work goes to memory. If the main lab has a `status/`, bring
    each worktree's status up to date (`.cudl/cudl status set -f <feature> <section> "<text>"`;
    no text removes a section that no longer holds).
-5. **Commit** the lab side of each feature: `.cudl/cudl commit -f <feature> -m "<summary>"` (and
+5. **Scripts.** Look through this session's scratchpad (and `scratch/`) for scripts whose output
+   a note, page or commit message of this session cites, or that will be run again: move each beside
+   what cites it in the lab (`notes/<topic>/`), point the citation at it, with the command that reruns
+   it. One-offs stay where they are.
+6. **Commit** the lab side of each feature: `.cudl/cudl commit -f <feature> -m "<summary>"` (and
    without `-f` where the session started). This commits the lab and any code already staged; code
    changes you haven't committed yet deserve their own commit and message first.
-6. Tell the user the session is wrapped.
+7. Tell the user the session is wrapped.
