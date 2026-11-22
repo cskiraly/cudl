@@ -7,6 +7,7 @@
       "Bash(.cudl/cudl commit:*)",
       "Bash(.cudl/cudl take:*)",
       "Bash(.cudl/cudl sync:*)",
+      "Bash(.cudl/cudl reparent:*)",
       "Bash(.cudl/cudl squash:*)",
       "Bash(.cudl/cudl keep:*)",
       "Bash(.cudl/cudl new:*)",

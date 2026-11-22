@@ -301,6 +301,23 @@ top of it. What that exposed, and what cudl does now:
   refused while the parent is live; once the parent is finished (a `cudl finish <parent>` commit
   on main, even with `--keep`), the child's `sync` re-points it to the integration branches. An
   abandoned parent stops `sync` until `--reparent`.
+- **`cudl reparent`** (2026-11, a lab's feedback: a feature made `--from A` whose code had to build on
+  B's tip, moved there with `reset --hard`, while cudl still counted and merged against A). Config only:
+  the parent and its id (the end mark dropped), and per owned repo (its branch exists, checked out or
+  not) the base `new --from <B>` would give it (B where B owns the repo, else the integration branch,
+  or where a finished A went), with `cudlparenttip` = the merge base with B: the newest B commit it
+  holds. A repo with a base of its own keeps it, but one equal to the integration branch counts as the
+  default. `main` only from a live parent (after a finish `sync` does it, after an abandon `sync
+  --reparent`). The report counts the old parent's commits from the boundary cudl recorded, not its
+  branch now. A feature private through its old parent gets the mark itself, as at an abandon. Refused,
+  nothing written: a loop, a parent or source not live, a stopped finish, a stopped abandon that would
+  mark it, an operation in progress (checked before the branch: a rebase detaches HEAD), a stopped
+  `sync --rebase`. A rerun completes a partial change. **One parent per feature**: a split (the lab on
+  A's notes, the code on B's) is `--base <repo>=B`, which `sync` already follows; `finish` can't use a
+  base that is a live feature other than the parent (main's checkout would have to be on it), so the
+  feature reparents onto B before it finishes, and a rewrite of such a base isn't detected. Known
+  limits: a sync or take of the same feature running meanwhile isn't serialised with it; a repo it
+  doesn't own, pinned at A's commit B's lab never pinned, is only named (a sync keeps that pin).
 - **Who runs what:** a table in `AGENTS.md`. Agents may run `new`, `squash`, `keep`, `sync`,
   `commit`, and `open` when asked; `finish`, `push`, `upgrade`, `split`, `clean-branch` are the
   user's. `cudl open` clears inherited session ids (and what marks a process as Claude Code's), so

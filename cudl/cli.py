@@ -26,7 +26,7 @@ from cudl.sessions import (
 from cudl.features import (
     cmd_commit, cmd_new, cmd_open, cmd_pr, cmd_private, cmd_push, cmd_squash, cmd_sync, cmd_take, hook_worktree_create,
 )
-from cudl.finish import cmd_finish, hook_worktree_remove, pending_finish
+from cudl.finish import cmd_finish, cmd_reparent, hook_worktree_remove, pending_finish
 from cudl.setup import USER_FILES, cmd_add, cmd_init, cmd_install, cmd_setup, cmd_upgrade
 from cudl.migrate import cmd_clean_branch, cmd_import_sessions, cmd_split
 
@@ -301,7 +301,7 @@ def render_page(main_top, quiet=True):
 
 # what may change what the page shows (not `keep`: the lab's git hooks run it inside cudl's own commits,
 # which hold the lab lock)
-PAGE_COMMANDS = ("add", "new", "take", "commit", "squash", "sync", "finish", "hook")
+PAGE_COMMANDS = ("add", "new", "take", "commit", "squash", "sync", "reparent", "finish", "hook")
 
 
 def page_lab(a):
@@ -609,6 +609,13 @@ def main(argv=None):
     ps.add_parser("status", parents=[here], allow_abbrev=False, help="each linked PR: state, reviews, new comments, "
                   "checks, and whether the branches here hold its head (in main: every worktree's)")
     p.set_defaults(fn=cmd_pr)
+
+    p = command("reparent", here_too=True, help="stack this feature on another live feature, or on none (main); "
+                "or, with --base, change one code repo's base. Config only: the next sync takes it in")
+    p.add_argument("parent", nargs="?", help="a live feature, or main: none")
+    p.add_argument("--base", action="append", metavar="REPO=BRANCH", help="this repo builds on that branch (a "
+                   "feature's: its code, the lab staying stacked as it is); repeatable")
+    p.set_defaults(fn=cmd_reparent)
 
     p = command("private", help="mark a feature as private work: finish and push refuse it and the features "
                 "stacked on it (--off lifts it)")

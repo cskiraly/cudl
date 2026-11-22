@@ -10,21 +10,22 @@ import os
 import shlex
 import shutil
 from contextlib import contextmanager, redirect_stdout
+from dataclasses import dataclass
 from pathlib import Path
 
 from cudl.core import (
     CudlError, GIT, TRAILERS, busy, changed_paths, code_strays, common_dir, conflicted, git, git_ok, has_staged,
-    head_branch, head_sha, index_pins, is_ancestor, is_checkout, lab_lock, mib, pinned, pinned_head, porcelain, run,
-    short, split_path, stale_pin, trailed, tree,
+    head_branch, head_sha, history_pins, index_pins, is_ancestor, is_checkout, lab_lock, mib, pinned, pinned_head,
+    porcelain, run, short, split_path, stale_pin, trailed, tree,
 )
-from cudl.lab import Lab, base_of, base_problem, keep_pins, keep_since, pins_in
+from cudl.lab import Lab, Repo, base_of, base_problem, keep_pins, keep_since, pins_in, require_feature, validate_name
 from cudl.journal import (
     INDEX, SESSION_DIRS, build_index, commit_leftover_logs, commit_session_dirs, log_leftovers,
     readable_frontmatter, session_file, sessions_dir,
 )
 from cudl.stack import (
     private_in,
-    adopt_legacy, feature_finished, feature_live, lab_cfg, lab_children, lab_parent,
+    adopt_legacy, feature_finished, feature_live, finish_destinations, lab_cfg, lab_children, lab_parent,
     mark_parent_done, parent_end, parent_state, remade_commits, remake_plan, remake_published, rewrite_advice,
     stacked_repos,
 )
@@ -934,3 +935,214 @@ def hook_worktree_remove(a):
         add_notice(main, f"wt/{w.feature} was kept when {'session ' + sid if sid else 'Claude Code'} asked to remove "
                          f"it: {e}\nTo remove it once that's dealt with: `cudl finish {w.feature} --abandon`")
         raise
+
+
+# --- reparent: change what a feature is stacked on ---
+
+@dataclass
+class Restack:
+    """One code repo the feature owns: its base and parent tip before and after."""
+    repo: Repo
+    dir: Path
+    base: str
+    new_base: str
+    old_tip: str  # the parent commit it took in, as recorded, or None
+    tip: str      # the one to record, or None
+
+
+def count(d, *args):
+    return int(run(GIT + ["rev-list", "--count", *args], d, check=False).stdout.strip() or 0)
+
+
+def plural(n, word, one="it", many="them"):
+    return f"{n} {word}{'' if n == 1 else 's'}", one if n == 1 else many
+
+
+def cmd_reparent(a):
+    """Stack a feature on another live feature, or on none (`main`); or, with --base, change only the base of
+    a code repo it owns. Config only: the lab's parent records, and each owned repo's base and the parent
+    commit it holds. The next sync takes the change in, rehearsed as always. Every check comes before the
+    first write, and a rerun completes a change a failure left halfway."""
+    w = Lab.find()
+    require_feature(w)
+    feat, main = w.feature, Lab(w.main)
+    m = main.main
+    if not a.parent and not a.base:
+        raise CudlError("reparent: name the new parent (a live feature, or main for none), or give "
+                        "--base <repo>=<branch>")
+    given = bool(a.parent)
+    new = None if a.parent == "main" else a.parent
+    if new:
+        validate_name(new)
+    with finish_lock(main):
+        if load_finish_state(main):
+            refuse_pending(main)
+        for f in sorted((common_dir(main) / ABANDON).glob("*.json")):
+            try:
+                kids = json.loads(f.read_text()).get("kids") or []
+            except (OSError, ValueError):
+                kids = []
+            if feat in kids:
+                raise CudlError(f"abandoning {f.stem} stopped before it was done, and its rerun marks {feat}, stacked on "
+                                f"it, as abandoned: rerun `cudl finish {f.stem} --abandon` first")
+        if not feature_live(main, feat):
+            raise CudlError(f"{feat} isn't a live feature (finished with --keep?): nothing to restack")
+        old = lab_parent(main, feat)
+        state, done = parent_end(main, feat) if old else (None, None)
+        if given:
+            if new == feat:
+                raise CudlError(f"{feat} can't be stacked on itself")
+            if new and not feature_live(main, new):
+                raise CudlError(f"no live feature {new} (finished, abandoned or never made): a feature is stacked on a "
+                                f"live one, or on none (main)")
+            if new and feat in stack_chain(main, new):
+                raise CudlError(f"{new} is stacked on {feat}: that would be a loop")
+            if not new and old and state != "live":
+                raise CudlError(f"{old} is {'finished' if state == 'completed' else 'abandoned'}: `cudl sync -f {feat}"
+                                f"{'' if state == 'completed' else ' --reparent'}` follows the integration branches "
+                                f"from there")
+        lab_new = new if given else old  # the parent once changed
+        bases = {}
+        for spec in a.base or []:
+            name, _, branch = spec.partition("=")
+            if not name or not branch:
+                raise CudlError(f"--base {spec}: use <repo>=<branch>")
+            bases[name] = branch
+        repos = w.repos()
+        problems = [f"--base {n}=…: no repo {n}" for n in bases if n not in repos]
+        what = busy(w.top)
+        if what:
+            problems.append(f"the lab worktree has {what} in progress")
+        plan = []
+        for r in repos.values():
+            d = w.top / r.path
+            if not is_checkout(d):
+                continue
+            what = busy(d)  # before the branch: a rebase detaches HEAD
+            if what:
+                problems.append(f"{r.name}: {what} in progress in {d}")
+                continue
+            if not git_ok(d, "rev-parse", "-q", "--verify", f"refs/heads/{feat}"):
+                if r.name in bases:
+                    problems.append(f"--base {r.name}=…: {feat} doesn't own {r.name} (`cudl take {r.name}` first)")
+                continue
+            if git(d, "config", f"branch.{feat}.cudlrebaseonto", check=False):
+                problems.append(f"{r.name}: a `cudl sync --rebase` stopped there: finish it (git -C {d} rebase "
+                                f"--continue, then cudl sync), or, if it was aborted: git -C {d} config --unset "
+                                f"branch.{feat}.cudlrebaseonto")
+                continue
+            base = base_of(d, feat, r)
+            if r.name in bases:
+                nb = bases[r.name]
+                why = base_problem(d, r, nb)
+                if why:
+                    problems.append(f"--base {r.name}={nb}: {why}")
+                    continue
+            elif given and base in {old, new, r.branch} - {None}:  # the base `new --from` gives, as it would now
+                pt = m / "wt" / new / r.path if new else None
+                if pt and is_checkout(pt) and head_branch(pt) == new:
+                    nb = new
+                else:  # where a finished parent went, as sync follows it
+                    nb = (finish_destinations(m, done).get(r.name) if base == old and state == "completed" else None) \
+                        or r.branch
+            else:
+                nb = base  # a base of its own (--base): kept
+            old_tip = git(d, "config", f"branch.{feat}.cudlparenttip", check=False) or None
+            if nb == lab_new and nb == base and base == old:
+                tip = old_tip  # still stacked the same way: what it took stays the boundary
+            elif lab_new and nb == lab_new:
+                tip = run(GIT + ["merge-base", feat, nb], d, check=False).stdout.strip() or None
+            else:
+                tip = None
+            plan.append(Restack(r, d, base, nb, old_tip, tip))
+        if problems:
+            raise CudlError("nothing changed:\n  " + "\n  ".join(problems))
+        same_parent = not given or (new == old and (state == "live" if new else True))
+        changes = [s for s in plan if s.new_base != s.base or s.tip != s.old_tip]
+        if same_parent and not changes:
+            print(f"{feat} is already " + (f"stacked on {lab_new}" if lab_new else "following the integration branches")
+                  + (" with those bases" if bases else ""))
+            return
+        was_private = private_in(main, feat)
+        adopt_legacy(main)  # ids first (it takes the lab lock itself)
+        marked = None
+        with lab_lock(main):
+            if given:
+                if new:
+                    git(m, "config", f"branch.feat/{feat}.cudlparent", new)
+                    git(m, "config", f"branch.feat/{feat}.cudlparentid", lab_cfg(main, new, "cudlid"))
+                for key in (() if new else ("cudlparent", "cudlparentid")) + ("cudlparentdone",):
+                    git(m, "config", "--unset", f"branch.feat/{feat}.{key}", check=False)
+            for s in changes:
+                git(s.dir, "config", f"branch.{feat}.cudlbase", s.new_base)
+                if s.tip:
+                    git(s.dir, "config", f"branch.{feat}.cudlparenttip", s.tip)
+                else:
+                    git(s.dir, "config", "--unset", f"branch.{feat}.cudlparenttip", check=False)
+            if was_private and not private_in(main, feat):  # it still holds that feature's commits
+                git(m, "config", f"branch.feat/{feat}.cudlprivate", "true")
+                marked = was_private
+    say_restacked(main, w, feat, old, state, lab_new, given, plan, marked)
+
+
+def say_restacked(main, w, feat, old, state, lab_new, given, plan, marked):
+    """What the change means: per repo the base and what it doesn't hold yet, what of the old parent it
+    still holds (counted from the boundary cudl recorded), pins the new parent's lab never had, and the lab
+    history of the old parent that goes into main with it."""
+    if given:
+        print((f"{feat} is stacked on {lab_new} now" if lab_new else f"{feat} follows the integration branches now")
+              + (f" (was {old})" if old and old != lab_new else ""))
+    elif old:
+        print(f"{feat}'s lab stays stacked on {old}")
+    for s in plan:
+        name, d = s.repo.name, s.dir
+        if s.new_base != s.base:
+            print(f"  {name}: based on {s.new_base} (was {s.base})")
+        elif given and s.base not in (old, lab_new, s.repo.branch):
+            print(f"  {name}: keeps its base {s.base}")
+        behind = count(d, f"{feat}..{s.new_base}")
+        if behind:
+            n, it = plural(behind, "commit")
+            print(f"  {name}: {s.new_base} has {n} {feat} doesn't hold yet: `cudl sync -f {feat}` merges {it}")
+        if old and s.base == old and s.new_base != old and s.old_tip and is_ancestor(d, s.old_tip, feat):
+            held = count(d, s.old_tip, "--not", f"refs/heads/{s.new_base}",
+                         *([f"refs/heads/{s.repo.branch}"] if git_ok(d, "rev-parse", "-q", "--verify",
+                                                                     f"refs/heads/{s.repo.branch}") else []))
+            if held:
+                n, it = plural(held, "commit")
+                print(f"  {name}: {feat} holds {n} of {old} that {s.new_base} doesn't have (up to {short(s.old_tip)}): "
+                      f"finishing {feat} merges {it} along; to leave {it} out, move {feat}'s own commits onto "
+                      f"{s.new_base} first (git -C {d} rebase --onto {s.new_base} {short(s.old_tip)} {feat})")
+        if s.new_base != lab_new and s.new_base != s.repo.branch and feature_live(main, s.new_base):
+            print(f"note: {name}'s base {s.new_base} is a feature {feat} isn't stacked on: sync merges it, but a "
+                  f"finish can't use it: `cudl reparent -f {feat} {s.new_base}` before finishing (the lab follows it too)")
+    if given:
+        say_new_parent(main, w, feat, old, state, lab_new, plan)
+    if marked:
+        print(f"{feat} is marked private now: it holds commits of {marked}, which is private (`cudl private "
+              f"{feat} --off` once it may go public)")
+
+
+def say_new_parent(main, w, feat, old, state, lab_new, plan):
+    m = main.main
+    ref = f"refs/heads/feat/{lab_new}" if lab_new else (head_branch(m) or "HEAD")
+    owned = {s.repo.name for s in plan}
+    for r in w.repos().values():
+        mine, theirs = pinned(w.top, r.path), pinned(m, r.path, ref)
+        if r.name in owned or not mine or not theirs or mine == theirs or mine in history_pins(m, ref, r.path):
+            continue
+        print(f"  {r.name}: pinned at {short(mine)}, which {lab_new or 'main'}'s lab never pinned: a sync keeps it and "
+              f"a finish would carry it into main; to take {short(theirs)} instead: git -C {w.top / r.path} checkout "
+              f"--detach {short(theirs)}, then `cudl commit -f {feat}`")
+    if old and old != lab_new and state == "live" and git_ok(m, "rev-parse", "-q", "--verify", f"refs/heads/feat/{old}"):
+        fork = run(GIT + ["merge-base", f"refs/heads/feat/{feat}", f"refs/heads/feat/{old}"], m, check=False).stdout.strip()
+        n_lab = count(m, fork, "--not", ref, head_branch(m) or "HEAD") if fork else 0
+        if n_lab:
+            n, it = plural(n_lab, "lab commit")
+            print(f"  lab: {feat} holds {n} of {old} that {lab_new or 'main'}'s lab doesn't (notes, scripts, logs, "
+                  f"old pins): finishing {feat} carries {it} into main")
+    if lab_new:
+        print(f"next: `cudl sync -f {feat}` takes {lab_new} in (checked before it writes); then `cudl finish --stack "
+              f"{feat}` finishes {lab_new}'s stack, then {feat}")
+    else:
+        print(f"next: `cudl sync -f {feat}`, then `cudl finish {feat}`")
