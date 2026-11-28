@@ -240,12 +240,32 @@ def parent_pin(w, feat, r, state, done, head):
     return None
 
 
+def repo_route(w, name):
+    """For a repo main has and this feature's lab doesn't (main added it since): the syncs that bring
+    it, from the lowest level of the stack that lacks it up to this feature; None if main hasn't it."""
+    r = Lab(w.main).repos().get(name)
+    if not r:
+        return None
+    chain, feat = [], w.feature
+    while feat and feat not in chain:  # this feature, then the live features under it
+        chain.append(feat)
+        feat = lab_parent(w, feat) if parent_end(w, feat)[0] == "live" else None
+    up = chain[::-1]
+    lacking = next((i for i, f in enumerate(up) if not pinned(w.main, r.path, f"refs/heads/feat/{f}")), None)
+    if lacking is None:
+        return None
+    steps = [f"cudl sync -f {f} --lab-only" for f in up[lacking:]]
+    return (f"main added it since {w.feature}'s lab last caught up: {', then '.join(steps)} "
+            f"{'brings' if len(steps) == 1 else 'bring'} it here")
+
+
 def cmd_take(a):
     w = Lab.find()
     require_feature(w)
     repos = w.repos()
     if a.repo not in repos:
-        raise CudlError(f"unknown repo {a.repo}")
+        route = repo_route(w, a.repo)
+        raise CudlError(f"unknown repo {a.repo}" + (f"; {route}, then `cudl take {a.repo}`" if route else ""))
     r = repos[a.repo]
     if not is_checkout(w.top / r.path):  # a repo main added later, left empty by the sync of an older cudl
         check_out_pinned(w, w.top, r)  # first: git in an empty directory would find the lab around it

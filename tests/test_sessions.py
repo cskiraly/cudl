@@ -1348,6 +1348,33 @@ class TestSessions(CudlTest):
         self.assertIn("memory/mine.md", self.git(self.w, "ls-tree", "-r", "--name-only", "HEAD", "memory"))
         self.assertNotIn("later.md", self.git(self.w, "show", "HEAD:memory/MEMORY.md"))
 
+    def test_the_memory_index_line_of_a_changed_file_goes_with_it(self):
+        """Another running session revises a memory file the lab already holds, and its line in `MEMORY.md`:
+        the file is left for it, and the index with it, so the committed line doesn't describe a file the
+        commit doesn't hold (eip-8077-lab's feedback, 11-22)."""
+        a, b = "a6b6c6d6-0000-4000-8000-000000000001", "b6b6c6d6-0000-4000-8000-000000000002"
+        ta, tb = self.exchange(a), self.exchange(b)
+        self.start(a, CLAUDE_CODE_SESSION_ID=a)
+        self.start(b, CLAUDE_CODE_SESSION_ID=b)
+        self.cudl("new", "f1", env={"CLAUDE_CODE_SESSION_ID": a})
+        index = self.w / "memory/MEMORY.md"
+        (self.w / "memory/theirs.md").write_text("---\nname: theirs\n---\nold\n")
+        index.write_text("- [theirs](theirs.md) — old\n")
+        self.git(self.w, "add", "memory")
+        self.git(self.w, "commit", "-q", "-m", "b's memory", "--", "memory")
+        self.wrote(tb, self.w / "memory/theirs.md")
+        self.wrote(tb, index)
+        self.wrote(ta, self.memory_file("mine"))
+        self.wrote(ta, index)  # both sessions wrote the index: neither's alone
+        (self.w / "memory/theirs.md").write_text("---\nname: theirs\n---\nrevised\n")
+        index.write_text("- [theirs](theirs.md) — revised\n- [mine](mine.md) — a's\n")
+        (self.w / "wt/f1/notes/n.md").write_text("n\n")
+        out = self.cudl("commit", "-f", "f1", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a}).stdout
+        self.assertIn(f"left memory/theirs.md for session {b[:8]}", out)
+        self.assertIn(f"left memory/MEMORY.md for session {b[:8]}", out)
+        self.assertEqual(self.git(self.w, "show", "HEAD:memory/MEMORY.md"), "- [theirs](theirs.md) — old")
+        self.assertEqual(self.git(self.w, "show", "HEAD:memory/theirs.md"), "---\nname: theirs\n---\nold")
+
     def test_the_memory_commit_names_its_session(self):
         """`commit -f`'s memory commit on main says which session committed it, not only the feature (two
         labs' feedback; it names the committer: what it holds may be another's, Codex's plan review)."""

@@ -58,7 +58,8 @@ From the labs' feedback since 0.2.0.
   - a memory file another running session wrote with a shell command (`cat > memory/x.md`), or
     through a subagent or a Codex it started: these count as that session's, as its file tools did;
   - `memory/MEMORY.md` with another session's line for a file it left: the index now waits with the
-    file it links, so the committed index never points at a missing file;
+    file it links, so the committed index never points at a missing file, nor describes a version of
+    one that isn't committed (a revised file the lab already held);
   - every untracked session log in the worktree, a running session's too: a session's whole commit
     takes its own logs and its subagents', and leaves the others' for their sessions.
   The memory commit on main names the session that made it.
@@ -71,6 +72,9 @@ From the labs' feedback since 0.2.0.
     `finish --stack <top>`).
 - `feedback`: an entry whose commit fails is taken out again, so the rerun records it once, not twice;
   it is written under the lab's lock, so another session's commit can't take it in first.
+- `take` of a repo main added after a feature was made said only "unknown repo": it now names the
+  `sync --lab-only` that brings it, for a stacked feature each one down the stack (segmentation-lab's
+  feedback).
 
 ## 0.2.0 (2026-11-05)
 

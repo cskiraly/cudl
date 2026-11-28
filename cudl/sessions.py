@@ -963,9 +963,10 @@ def index_links(text):
 
 def index_holds(top, take, left):
     """{path: (session, names)} of memory paths a commit of `take` must leave besides `left` (path:
-    session), so that the committed index never points at a file its commit lacks: memory/MEMORY.md
-    when a line HEAD's index doesn't have links a memory file that is there but that the commit won't
-    hold (neither in HEAD nor added by it); and while the index stays as HEAD has it with a change
+    session), so that the committed index never points at a file its commit lacks, nor describes a
+    version of one it leaves: memory/MEMORY.md when a line HEAD's index doesn't have links a memory file
+    that is left, or that is there but that the commit won't hold (neither in HEAD nor added by it); and
+    while the index stays as HEAD has it with a change
     this commit doesn't take (that one, or another session's), the deletions of files HEAD's index
     links."""
     index, top = "memory/MEMORY.md", Path(top)
@@ -979,8 +980,9 @@ def index_holds(top, take, left):
             return {}
         old = set(head.splitlines())
         missing = sorted(n for n in index_links("\n".join(l for l in now.splitlines() if l not in old))
-                         if (top / "memory" / n).is_file() and f"memory/{n}" not in rest
-                         and not git_ok(top, "cat-file", "-e", f"HEAD:memory/{n}"))
+                         if f"memory/{n}" in left
+                         or ((top / "memory" / n).is_file() and f"memory/{n}" not in rest
+                             and not git_ok(top, "cat-file", "-e", f"HEAD:memory/{n}")))
         if missing:
             who = next((left[f"memory/{n}"] for n in missing if f"memory/{n}" in left), None)
             out[index], stays = (who, missing), True

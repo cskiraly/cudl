@@ -31,6 +31,32 @@ class TestStacks(CudlTest):
         out = self.cudl("commit", "-A", "-m", "beta work", cwd=ct).stdout
         self.assertIn("beta: was pinned; now on branch c (base main)", out)
 
+    def test_take_of_a_repo_main_added_names_the_syncs_that_bring_it(self):
+        """A repo main added after a stacked feature was made isn't in its lab, which follows its parent's:
+        take names the syncs that bring it, down the stack (segmentation-lab's feedback, 11-27)."""
+        self.cudl("new", "p", "-r", "alpha")
+        self.cudl("new", "c", "--from", "p")
+        self.cudl("new", "solo")
+        self.cudl("add", "gamma", str(self.upstream("gamma", "main")))
+        ct = self.w / "wt/c"
+        p = self.cudl("take", "gamma", cwd=ct, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("main added it since c's lab last caught up: cudl sync -f p --lab-only, then cudl sync -f c "
+                      "--lab-only bring it here", p.stderr)
+        p = self.cudl("take", "gamma", cwd=self.w / "wt/solo", check=False)
+        self.assertIn("main added it since solo's lab last caught up: cudl sync -f solo --lab-only brings it here",
+                      p.stderr)
+        self.cudl("sync", "-f", "p", "--lab-only")
+        p = self.cudl("take", "gamma", cwd=ct, check=False)  # p has it now: only c's sync is left
+        self.assertIn("cudl sync -f c --lab-only brings it here", p.stderr)
+        self.assertNotIn("-f p", p.stderr)
+        self.cudl("sync", "-f", "c", "--lab-only")
+        self.cudl("take", "gamma", cwd=ct)
+        self.assertEqual(self.branch(ct / "code/gamma"), "c")
+        p = self.cudl("take", "nosuch", cwd=ct, check=False)
+        self.assertIn("unknown repo nosuch", p.stderr)
+        self.assertNotIn("sync", p.stderr)
+
     def test_new_from_seeds_the_committed_handoff(self):
         self.cudl("new", "p")
         pt = self.w / "wt/p"

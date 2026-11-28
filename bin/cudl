@@ -2460,9 +2460,10 @@ def index_links(text):
 
 def index_holds(top, take, left):
     """{path: (session, names)} of memory paths a commit of `take` must leave besides `left` (path:
-    session), so that the committed index never points at a file its commit lacks: memory/MEMORY.md
-    when a line HEAD's index doesn't have links a memory file that is there but that the commit won't
-    hold (neither in HEAD nor added by it); and while the index stays as HEAD has it with a change
+    session), so that the committed index never points at a file its commit lacks, nor describes a
+    version of one it leaves: memory/MEMORY.md when a line HEAD's index doesn't have links a memory file
+    that is left, or that is there but that the commit won't hold (neither in HEAD nor added by it); and
+    while the index stays as HEAD has it with a change
     this commit doesn't take (that one, or another session's), the deletions of files HEAD's index
     links."""
     index, top = "memory/MEMORY.md", Path(top)
@@ -2476,8 +2477,9 @@ def index_holds(top, take, left):
             return {}
         old = set(head.splitlines())
         missing = sorted(n for n in index_links("\n".join(l for l in now.splitlines() if l not in old))
-                         if (top / "memory" / n).is_file() and f"memory/{n}" not in rest
-                         and not git_ok(top, "cat-file", "-e", f"HEAD:memory/{n}"))
+                         if f"memory/{n}" in left
+                         or ((top / "memory" / n).is_file() and f"memory/{n}" not in rest
+                             and not git_ok(top, "cat-file", "-e", f"HEAD:memory/{n}")))
         if missing:
             who = next((left[f"memory/{n}"] for n in missing if f"memory/{n}" in left), None)
             out[index], stays = (who, missing), True
@@ -3030,12 +3032,32 @@ def parent_pin(w, feat, r, state, done, head):
     return None
 
 
+def repo_route(w, name):
+    """For a repo main has and this feature's lab doesn't (main added it since): the syncs that bring
+    it, from the lowest level of the stack that lacks it up to this feature; None if main hasn't it."""
+    r = Lab(w.main).repos().get(name)
+    if not r:
+        return None
+    chain, feat = [], w.feature
+    while feat and feat not in chain:  # this feature, then the live features under it
+        chain.append(feat)
+        feat = lab_parent(w, feat) if parent_end(w, feat)[0] == "live" else None
+    up = chain[::-1]
+    lacking = next((i for i, f in enumerate(up) if not pinned(w.main, r.path, f"refs/heads/feat/{f}")), None)
+    if lacking is None:
+        return None
+    steps = [f"cudl sync -f {f} --lab-only" for f in up[lacking:]]
+    return (f"main added it since {w.feature}'s lab last caught up: {', then '.join(steps)} "
+            f"{'brings' if len(steps) == 1 else 'bring'} it here")
+
+
 def cmd_take(a):
     w = Lab.find()
     require_feature(w)
     repos = w.repos()
     if a.repo not in repos:
-        raise CudlError(f"unknown repo {a.repo}")
+        route = repo_route(w, a.repo)
+        raise CudlError(f"unknown repo {a.repo}" + (f"; {route}, then `cudl take {a.repo}`" if route else ""))
     r = repos[a.repo]
     if not is_checkout(w.top / r.path):  # a repo main added later, left empty by the sync of an older cudl
         check_out_pinned(w, w.top, r)  # first: git in an empty directory would find the lab around it
