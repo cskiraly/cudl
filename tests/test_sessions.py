@@ -1375,6 +1375,43 @@ class TestSessions(CudlTest):
         self.assertEqual(self.git(self.w, "show", "HEAD:memory/MEMORY.md"), "- [theirs](theirs.md) — old")
         self.assertEqual(self.git(self.w, "show", "HEAD:memory/theirs.md"), "---\nname: theirs\n---\nold")
 
+    def test_the_memory_index_waits_for_a_file_no_commit_takes_yet(self):
+        """A memory file staged and then changed again isn't committed by cudl (it's for whoever staged it):
+        an index line that describes it waits too; and an index waiting for files left for two sessions
+        names neither (the code review)."""
+        a, b, c = (x + "7b7c7d7-0000-4000-8000-00000000000" + n for x, n in zip("abc", "123"))
+        ta, tb, tc = self.exchange(a), self.exchange(b), self.exchange(c)
+        for s in (a, b, c):
+            self.start(s, CLAUDE_CODE_SESSION_ID=s)
+        self.cudl("new", "f1", env={"CLAUDE_CODE_SESSION_ID": a})
+        index = self.w / "memory/MEMORY.md"
+        for n in ("split", "bs", "cs"):
+            (self.w / f"memory/{n}.md").write_text(f"---\nname: {n}\n---\nold\n")
+        index.write_text("- [split](split.md) — old\n- [bs](bs.md) — old\n- [cs](cs.md) — old\n")
+        self.git(self.w, "add", "memory")
+        self.git(self.w, "commit", "-q", "-m", "memory", "--", "memory")
+        self.wrote(ta, index)
+        (self.w / "memory/split.md").write_text("---\nname: split\n---\nstaged\n")
+        self.git(self.w, "add", "memory/split.md")
+        (self.w / "memory/split.md").write_text("---\nname: split\n---\nchanged again\n")
+        index.write_text("- [split](split.md) — revised\n- [bs](bs.md) — old\n- [cs](cs.md) — old\n")
+        (self.w / "wt/f1/notes/n.md").write_text("n\n")
+        out = self.cudl("commit", "-f", "f1", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a}).stdout
+        self.assertIn("left memory/MEMORY.md: it links split.md", out)
+        self.assertIn("[split](split.md) — old", self.git(self.w, "show", "HEAD:memory/MEMORY.md"))
+        self.git(self.w, "commit", "-q", "-m", "split", "--", "memory/split.md", "memory/MEMORY.md")
+        for t, n in ((tb, "bs"), (tc, "cs")):
+            self.wrote(t, self.w / f"memory/{n}.md")
+            self.wrote(t, index)
+            (self.w / f"memory/{n}.md").write_text(f"---\nname: {n}\n---\nrevised\n")
+        index.write_text("- [split](split.md) — revised\n- [bs](bs.md) — revised\n- [cs](cs.md) — revised\n")
+        (self.w / "wt/f1/notes/n2.md").write_text("n\n")
+        out = self.cudl("commit", "-f", "f1", "-m", "notes", env={"CLAUDE_CODE_SESSION_ID": a}).stdout
+        self.assertIn("left memory/MEMORY.md: it links bs.md, cs.md", out)
+        self.assertIn(f"left memory/bs.md for session {b[:8]}", out)
+        self.assertIn(f"left memory/cs.md for session {c[:8]}", out)
+        self.assertIn("[bs](bs.md) — old", self.git(self.w, "show", "HEAD:memory/MEMORY.md"))
+
     def test_the_memory_commit_names_its_session(self):
         """`commit -f`'s memory commit on main says which session committed it, not only the feature (two
         labs' feedback; it names the committer: what it holds may be another's, Codex's plan review)."""

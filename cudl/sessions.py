@@ -964,9 +964,9 @@ def index_links(text):
 def index_holds(top, take, left):
     """{path: (session, names)} of memory paths a commit of `take` must leave besides `left` (path:
     session), so that the committed index never points at a file its commit lacks, nor describes a
-    version of one it leaves: memory/MEMORY.md when a line HEAD's index doesn't have links a memory file
-    that is left, or that is there but that the commit won't hold (neither in HEAD nor added by it); and
-    while the index stays as HEAD has it with a change
+    version of one it doesn't take: memory/MEMORY.md when a line HEAD's index doesn't have links a memory
+    file that is changed and not taken (left, staged and changed again, or new and left out),
+    named for the session it waits for when that is one; and while the index stays as HEAD has it with a change
     this commit doesn't take (that one, or another session's), the deletions of files HEAD's index
     links."""
     index, top = "memory/MEMORY.md", Path(top)
@@ -978,13 +978,12 @@ def index_holds(top, take, left):
             now = (top / index).read_text()
         except (OSError, UnicodeDecodeError):
             return {}
-        old = set(head.splitlines())
+        old, changed = set(head.splitlines()), changed_paths(top, "memory")
         missing = sorted(n for n in index_links("\n".join(l for l in now.splitlines() if l not in old))
-                         if f"memory/{n}" in left
-                         or ((top / "memory" / n).is_file() and f"memory/{n}" not in rest
-                             and not git_ok(top, "cat-file", "-e", f"HEAD:memory/{n}")))
+                         if f"memory/{n}" in changed and f"memory/{n}" not in rest)
         if missing:
-            who = next((left[f"memory/{n}"] for n in missing if f"memory/{n}" in left), None)
+            owners = {left.get(f"memory/{n}") for n in missing}
+            who = owners.pop() if len(owners) == 1 else None
             out[index], stays = (who, missing), True
     elif changed_paths(top, index):
         stays = True
@@ -1004,9 +1003,10 @@ def memory_left(w, sid, take):
     left = {p: f"for session {s[:8]}, which wrote it and is still running (its own commit or end takes it; if "
                f"that session is gone, yours does: `cudl commit --lab {p}`)" for p, s in theirs.items()}
     for p, (s, names) in index_holds(w.main, paths, theirs).items():
-        what = (f"it links {', '.join(names)}, which this commit doesn't hold" if p.endswith("MEMORY.md") else
+        what = (f"it links {', '.join(names)}, which this commit doesn't take" if p.endswith("MEMORY.md") else
                 "the index it is linked from waits")
-        left[p] = (f"for session {s[:8]}: " if s else ": ") + what + " (the commit that takes that file takes it)"
+        left[p] = (f"for session {s[:8]}: " if s else ": ") + what + \
+            f" (it goes with the commit that takes {'that file' if len(names) == 1 else 'those files'}, or a later one)"
     return left
 
 

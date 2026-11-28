@@ -33,7 +33,8 @@ class TestStacks(CudlTest):
 
     def test_take_of_a_repo_main_added_names_the_syncs_that_bring_it(self):
         """A repo main added after a stacked feature was made isn't in its lab, which follows its parent's:
-        take names the syncs that bring it, down the stack (segmentation-lab's feedback, 11-27)."""
+        take names the syncs that bring it, down the stack (segmentation-lab's feedback, 11-27), and the
+        take to run again, with the feature it was for (the code review)."""
         self.cudl("new", "p", "-r", "alpha")
         self.cudl("new", "c", "--from", "p")
         self.cudl("new", "solo")
@@ -42,19 +43,47 @@ class TestStacks(CudlTest):
         p = self.cudl("take", "gamma", cwd=ct, check=False)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("main added it since c's lab last caught up: cudl sync -f p --lab-only, then cudl sync -f c "
-                      "--lab-only bring it here", p.stderr)
-        p = self.cudl("take", "gamma", cwd=self.w / "wt/solo", check=False)
-        self.assertIn("main added it since solo's lab last caught up: cudl sync -f solo --lab-only brings it here",
-                      p.stderr)
+                      "--lab-only bring it here, then `cudl take gamma -f c`", p.stderr)
+        p = self.cudl("take", "gamma", "-f", "solo", "--base", "main", check=False)  # from the main lab
+        self.assertIn("main added it since solo's lab last caught up: cudl sync -f solo --lab-only brings it here, "
+                      "then `cudl take gamma -f solo --base main`", p.stderr)
         self.cudl("sync", "-f", "p", "--lab-only")
+        g = self.w / "wt/p/code/gamma"  # the sync checked it out, pinned: not the take
+        self.assertEqual((self.head(g), self.branch(g)), (self.pin(self.w / "wt/p", "code/gamma"), None))
         p = self.cudl("take", "gamma", cwd=ct, check=False)  # p has it now: only c's sync is left
         self.assertIn("cudl sync -f c --lab-only brings it here", p.stderr)
         self.assertNotIn("-f p", p.stderr)
         self.cudl("sync", "-f", "c", "--lab-only")
+        self.assertEqual((self.head(ct / "code/gamma"), self.branch(ct / "code/gamma")), (self.pin(ct, "code/gamma"), None))
         self.cudl("take", "gamma", cwd=ct)
         self.assertEqual(self.branch(ct / "code/gamma"), "c")
         p = self.cudl("take", "nosuch", cwd=ct, check=False)
         self.assertIn("unknown repo nosuch", p.stderr)
+        self.assertNotIn("sync", p.stderr)
+
+    def test_take_s_route_stops_where_the_repo_is_and_at_an_ended_parent(self):
+        """The syncs take names (the code review): from the feature down, only to the first level that has
+        the repo (a parent restacked onto an older feature); `--reparent` at a level whose parent was
+        abandoned, where `--lab-only` refuses; none for a repo main has staged but not committed."""
+        self.cudl("new", "g")
+        self.cudl("new", "p", "-r", "alpha")
+        self.cudl("new", "c", "--from", "p")
+        self.cudl("new", "q")
+        self.cudl("new", "d", "--from", "q")
+        self.cudl("add", "gamma", str(self.upstream("gamma", "main")))
+        self.cudl("sync", "-f", "p", "--lab-only")
+        self.cudl("reparent", "-f", "p", "g")  # g never had gamma
+        p = self.cudl("take", "gamma", "-f", "c", check=False)
+        self.assertIn("main added it since c's lab last caught up: cudl sync -f c --lab-only brings it here", p.stderr)
+        self.assertNotIn("-f g", p.stderr)
+        self.cudl("finish", "q", "--abandon")
+        p = self.cudl("take", "gamma", "-f", "d", check=False)
+        self.assertIn("cudl sync -f d --reparent brings it here", p.stderr)
+        self.cudl("sync", "-f", "d", "--reparent")
+        self.cudl("take", "gamma", "-f", "d")
+        self.git(self.w, "config", "-f", ".gitmodules", "submodule.zeta.path", "code/zeta")  # an add that didn't commit
+        p = self.cudl("take", "zeta", "-f", "c", check=False)
+        self.assertIn("unknown repo zeta", p.stderr)
         self.assertNotIn("sync", p.stderr)
 
     def test_new_from_seeds_the_committed_handoff(self):

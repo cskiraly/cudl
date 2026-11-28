@@ -73,8 +73,8 @@ From the labs' feedback since 0.2.0.
 - `feedback`: an entry whose commit fails is taken out again, so the rerun records it once, not twice;
   it is written under the lab's lock, so another session's commit can't take it in first.
 - `take` of a repo main added after a feature was made said only "unknown repo": it now names the
-  `sync --lab-only` that brings it, for a stacked feature each one down the stack (segmentation-lab's
-  feedback).
+  syncs that bring it (`sync --lab-only`, for a stacked feature each level down to one that has it;
+  `--reparent` where a parent was abandoned), then the take to run again (segmentation-lab's feedback).
 
 ## 0.2.0 (2026-11-05)
 

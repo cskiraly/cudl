@@ -2461,9 +2461,9 @@ def index_links(text):
 def index_holds(top, take, left):
     """{path: (session, names)} of memory paths a commit of `take` must leave besides `left` (path:
     session), so that the committed index never points at a file its commit lacks, nor describes a
-    version of one it leaves: memory/MEMORY.md when a line HEAD's index doesn't have links a memory file
-    that is left, or that is there but that the commit won't hold (neither in HEAD nor added by it); and
-    while the index stays as HEAD has it with a change
+    version of one it doesn't take: memory/MEMORY.md when a line HEAD's index doesn't have links a memory
+    file that is changed and not taken (left, staged and changed again, or new and left out),
+    named for the session it waits for when that is one; and while the index stays as HEAD has it with a change
     this commit doesn't take (that one, or another session's), the deletions of files HEAD's index
     links."""
     index, top = "memory/MEMORY.md", Path(top)
@@ -2475,13 +2475,12 @@ def index_holds(top, take, left):
             now = (top / index).read_text()
         except (OSError, UnicodeDecodeError):
             return {}
-        old = set(head.splitlines())
+        old, changed = set(head.splitlines()), changed_paths(top, "memory")
         missing = sorted(n for n in index_links("\n".join(l for l in now.splitlines() if l not in old))
-                         if f"memory/{n}" in left
-                         or ((top / "memory" / n).is_file() and f"memory/{n}" not in rest
-                             and not git_ok(top, "cat-file", "-e", f"HEAD:memory/{n}")))
+                         if f"memory/{n}" in changed and f"memory/{n}" not in rest)
         if missing:
-            who = next((left[f"memory/{n}"] for n in missing if f"memory/{n}" in left), None)
+            owners = {left.get(f"memory/{n}") for n in missing}
+            who = owners.pop() if len(owners) == 1 else None
             out[index], stays = (who, missing), True
     elif changed_paths(top, index):
         stays = True
@@ -2501,9 +2500,10 @@ def memory_left(w, sid, take):
     left = {p: f"for session {s[:8]}, which wrote it and is still running (its own commit or end takes it; if "
                f"that session is gone, yours does: `cudl commit --lab {p}`)" for p, s in theirs.items()}
     for p, (s, names) in index_holds(w.main, paths, theirs).items():
-        what = (f"it links {', '.join(names)}, which this commit doesn't hold" if p.endswith("MEMORY.md") else
+        what = (f"it links {', '.join(names)}, which this commit doesn't take" if p.endswith("MEMORY.md") else
                 "the index it is linked from waits")
-        left[p] = (f"for session {s[:8]}: " if s else ": ") + what + " (the commit that takes that file takes it)"
+        left[p] = (f"for session {s[:8]}: " if s else ": ") + what + \
+            f" (it goes with the commit that takes {'that file' if len(names) == 1 else 'those files'}, or a later one)"
     return left
 
 
@@ -3033,21 +3033,25 @@ def parent_pin(w, feat, r, state, done, head):
 
 
 def repo_route(w, name):
-    """For a repo main has and this feature's lab doesn't (main added it since): the syncs that bring
-    it, from the lowest level of the stack that lacks it up to this feature; None if main hasn't it."""
+    """For a repo main has committed and this feature's lab hasn't (main added it since): the syncs that
+    bring it, from the feature down its stack to the first level that has it; None if there are none."""
     r = Lab(w.main).repos().get(name)
-    if not r:
+    if not r or not pinned(w.main, r.path):  # not a staged add whose commit failed
         return None
-    chain, feat = [], w.feature
-    while feat and feat not in chain:  # this feature, then the live features under it
-        chain.append(feat)
-        feat = lab_parent(w, feat) if parent_end(w, feat)[0] == "live" else None
-    up = chain[::-1]
-    lacking = next((i for i, f in enumerate(up) if not pinned(w.main, r.path, f"refs/heads/feat/{f}")), None)
-    if lacking is None:
+    steps, feat, seen = [], w.feature, set()
+    while feat and feat not in seen:
+        seen.add(feat)
+        if pinned(w.main, r.path, f"refs/heads/feat/{feat}"):
+            break
+        state = parent_end(w, feat)[0]
+        if state == "abandoned":  # where --lab-only refuses: the way on is a decision, sync's own
+            steps.append(f"cudl sync -f {feat} --reparent")
+            break
+        steps.append(f"cudl sync -f {feat} --lab-only")
+        feat = lab_parent(w, feat) if state == "live" else None
+    if not steps:
         return None
-    steps = [f"cudl sync -f {f} --lab-only" for f in up[lacking:]]
-    return (f"main added it since {w.feature}'s lab last caught up: {', then '.join(steps)} "
+    return (f"main added it since {w.feature}'s lab last caught up: {', then '.join(steps[::-1])} "
             f"{'brings' if len(steps) == 1 else 'bring'} it here")
 
 
@@ -3057,7 +3061,8 @@ def cmd_take(a):
     repos = w.repos()
     if a.repo not in repos:
         route = repo_route(w, a.repo)
-        raise CudlError(f"unknown repo {a.repo}" + (f"; {route}, then `cudl take {a.repo}`" if route else ""))
+        again = f"cudl take {a.repo} -f {w.feature}" + (f" --base {a.base}" if a.base else "")
+        raise CudlError(f"unknown repo {a.repo}" + (f"; {route}, then `{again}`" if route else ""))
     r = repos[a.repo]
     if not is_checkout(w.top / r.path):  # a repo main added later, left empty by the sync of an older cudl
         check_out_pinned(w, w.top, r)  # first: git in an empty directory would find the lab around it

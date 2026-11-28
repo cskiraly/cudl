@@ -241,21 +241,25 @@ def parent_pin(w, feat, r, state, done, head):
 
 
 def repo_route(w, name):
-    """For a repo main has and this feature's lab doesn't (main added it since): the syncs that bring
-    it, from the lowest level of the stack that lacks it up to this feature; None if main hasn't it."""
+    """For a repo main has committed and this feature's lab hasn't (main added it since): the syncs that
+    bring it, from the feature down its stack to the first level that has it; None if there are none."""
     r = Lab(w.main).repos().get(name)
-    if not r:
+    if not r or not pinned(w.main, r.path):  # not a staged add whose commit failed
         return None
-    chain, feat = [], w.feature
-    while feat and feat not in chain:  # this feature, then the live features under it
-        chain.append(feat)
-        feat = lab_parent(w, feat) if parent_end(w, feat)[0] == "live" else None
-    up = chain[::-1]
-    lacking = next((i for i, f in enumerate(up) if not pinned(w.main, r.path, f"refs/heads/feat/{f}")), None)
-    if lacking is None:
+    steps, feat, seen = [], w.feature, set()
+    while feat and feat not in seen:
+        seen.add(feat)
+        if pinned(w.main, r.path, f"refs/heads/feat/{feat}"):
+            break
+        state = parent_end(w, feat)[0]
+        if state == "abandoned":  # where --lab-only refuses: the way on is a decision, sync's own
+            steps.append(f"cudl sync -f {feat} --reparent")
+            break
+        steps.append(f"cudl sync -f {feat} --lab-only")
+        feat = lab_parent(w, feat) if state == "live" else None
+    if not steps:
         return None
-    steps = [f"cudl sync -f {f} --lab-only" for f in up[lacking:]]
-    return (f"main added it since {w.feature}'s lab last caught up: {', then '.join(steps)} "
+    return (f"main added it since {w.feature}'s lab last caught up: {', then '.join(steps[::-1])} "
             f"{'brings' if len(steps) == 1 else 'bring'} it here")
 
 
@@ -265,7 +269,8 @@ def cmd_take(a):
     repos = w.repos()
     if a.repo not in repos:
         route = repo_route(w, a.repo)
-        raise CudlError(f"unknown repo {a.repo}" + (f"; {route}, then `cudl take {a.repo}`" if route else ""))
+        again = f"cudl take {a.repo} -f {w.feature}" + (f" --base {a.base}" if a.base else "")
+        raise CudlError(f"unknown repo {a.repo}" + (f"; {route}, then `{again}`" if route else ""))
     r = repos[a.repo]
     if not is_checkout(w.top / r.path):  # a repo main added later, left empty by the sync of an older cudl
         check_out_pinned(w, w.top, r)  # first: git in an empty directory would find the lab around it
