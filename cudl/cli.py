@@ -122,8 +122,10 @@ def write_status(w, label, change, what):
     main = Lab(w.main)
     problem = page_problem(main)
     if problem:
-        raise CudlError(f"nothing written: {problem}, so cudl won't replace it. Move it aside first (git mv "
-                        f"{STATUS_PAGE} notes/status-before-cudl.md, and commit), then `cudl status set` its sections")
+        raise CudlError(f"nothing written: {problem}, so the lab keeps it by hand and cudl won't replace it: change "
+                        f"it the way the lab's own instructions say (its CLAUDE.md or AGENTS.md), not with an edit in "
+                        f"passing, as other sessions may be writing it. For cudl to keep it instead (the user's choice): "
+                        f"git mv {STATUS_PAGE} notes/status-before-cudl.md, commit, then `cudl status set` its sections")
     link_session(w)  # before the lock, which a new linked log takes
     if label != "main":
         adopt_legacy(main)  # a feature from before ids gets one now: one given later would disown this fragment

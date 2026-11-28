@@ -51,8 +51,9 @@ class TestStatus(CudlTest):
         self.assertNotIn("status/main.md", self.git(self.w, "ls-files", "status"))
 
     def test_a_page_cudl_didn_t_write_is_kept(self):
-        """A STATUS.md the lab keeps by hand, tracked: status set refuses, writes nothing, and says how to
-        move to the fragments."""
+        """A STATUS.md the lab keeps by hand, tracked: status set refuses, writes nothing, sends the agent to
+        the lab's own way of keeping it rather than an edit in passing (segmentation-lab's feedback, 11-22:
+        sessions refused this way edited it by hand at once), and says how to move to the fragments."""
         (self.w / "STATUS.md").write_text("# Where we are\n\nmine\n")
         self.git(self.w, "add", "STATUS.md")
         self.git(self.w, "commit", "-q", "-m", "a page of my own")
@@ -61,6 +62,9 @@ class TestStatus(CudlTest):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("STATUS.md is tracked", p.stderr)
         self.assertIn("git mv STATUS.md", p.stderr)
+        self.assertIn("change it the way the lab's own instructions say (its CLAUDE.md or AGENTS.md), not with an "
+                      "edit in passing", p.stderr)
+        self.assertIn("the user's choice", p.stderr)
         self.assertEqual(self.head(self.w), head)
         self.assertFalse((self.w / "status").exists())
         self.assertEqual((self.w / "STATUS.md").read_text(), "# Where we are\n\nmine\n")

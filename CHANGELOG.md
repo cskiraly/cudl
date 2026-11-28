@@ -75,6 +75,9 @@ From the labs' feedback since 0.2.0.
 - `take` of a repo main added after a feature was made said only "unknown repo": it now names the
   syncs that bring it (`sync --lab-only`, for a stacked feature each level down to one that has it;
   `--reparent` where a parent was abandoned), then the take to run again (segmentation-lab's feedback).
+- `status set` beside a `STATUS.md` the lab keeps by hand: the refusal now sends the agent to the lab's
+  own way of keeping it rather than an edit in passing, and leaves the move to cudl's page to the user
+  (segmentation-lab's feedback: sessions refused this way edited the page by hand at once).
 
 ## 0.2.0 (2026-11-05)
 
