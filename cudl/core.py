@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 # the release this is; between releases, the last one's +dev (tests/test_source.py holds the rule)
-VERSION = "0.2.0+dev"
+VERSION = "0.3.0"
 MARKER = ".cudl.json"
 # cudl runs only as one file, bin/cudl or a lab's copy of it (.cudl/cudl), which tools/bundle.py builds
 # from these modules: in any of them, __file__ is that file

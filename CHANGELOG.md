@@ -3,7 +3,7 @@
 Releases are tagged `vX.Y.Z`. `cudl --version` says which one you run, and `.cudl/cudl --version`
 which one a lab runs; a build between releases says `X.Y.Z+dev`, after the release it follows.
 
-## Unreleased
+## 0.3.0 (2026-11-29)
 
 From the labs' feedback since 0.2.0.
 
@@ -78,6 +78,15 @@ From the labs' feedback since 0.2.0.
 - `status set` beside a `STATUS.md` the lab keeps by hand: the refusal now sends the agent to the lab's
   own way of keeping it rather than an edit in passing, and leaves the move to cudl's page to the user
   (segmentation-lab's feedback: sessions refused this way edited the page by hand at once).
+
+### Upgrading
+
+`git pull` in your clone (or `git checkout v0.3.0`), then in each lab `cudl upgrade`, and the
+commit line it prints. A feature made before gets the new `.cudl/cudl` with `cudl sync --lab-only -f
+<feature>`, which leaves the code branches it owns as they are (in a stack, the bottom first: a child
+follows its parent's lab). The lab's `AGENTS.md`, skills and `.claude/settings.json` (allow rules for
+`reparent`, `summarize` and `pr`) are updated where you haven't edited them; `upgrade` names what it
+left. Nothing in the hooks changed: no Codex re-trust.
 
 ## 0.2.0 (2026-11-05)
 
